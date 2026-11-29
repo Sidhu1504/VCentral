@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import logging
 import secrets
 import ssl
@@ -29,6 +30,8 @@ PLATFORMS = {
     "windows-386": "vcentral-agent-windows-386.exe",
     "windows-legacy-amd64": "vcentral-agent-windows-legacy-amd64.exe",
     "windows-legacy-386": "vcentral-agent-windows-legacy-386.exe",
+    "freebsd-amd64": "vcentral-agent-freebsd-amd64",  # pfSense, OPNsense, FreeBSD
+    "freebsd-arm64": "vcentral-agent-freebsd-arm64",
 }
 
 
@@ -93,6 +96,12 @@ def link_agent(db: Session, agent: Agent) -> None:
         return
     old = agent.vm_id
     vm, source = find_vm(db, agent)
+    if vm is not None and vm.id != old:
+        taken = db.scalar(select(Agent.id).where(Agent.vm_id == vm.id, Agent.status == "active", Agent.id != agent.id).limit(1))
+        if taken is not None:
+            # Another agent already speaks for this VM: never switch automatically (could be a spoofed BIOS UUID /
+            # MAC). It stays unlinked until an admin links it by hand on the Agents page.
+            vm, source = None, None
     agent.vm_id, agent.link_source = (vm.id, source) if vm else (None, None)
     db.flush()
     refresh_managed(db, [old, agent.vm_id])
@@ -166,3 +175,21 @@ def manifest() -> dict:
 
 def latest_agent_version() -> str | None:
     return manifest().get("version")
+
+
+def _version_key(v: str) -> tuple:
+    parts = []
+    for p in re.split(r"[.+-]", v or ""):
+        parts.append((0, int(p), "") if p.isdigit() else (1, 0, p))
+    return tuple(parts)
+
+
+def is_outdated(version: str | None, latest: str | None = None) -> bool:
+    """True only when the agent is older than the build this server carries (newer or equal is fine).
+
+    The agent has its own version (agent/VERSION), bumped only when the agent itself changes, so a vCentral
+    upgrade without agent changes does not ask for agent updates."""
+    latest = latest if latest is not None else latest_agent_version()
+    if not latest or not version or version == "dev":
+        return False
+    return _version_key(version) < _version_key(latest)

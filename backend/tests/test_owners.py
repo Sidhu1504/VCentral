@@ -102,7 +102,7 @@ def test_dashboard_lists_new_and_deleted_vms(client):
 
 def test_template_token_check(client):
     one = client.post("/api/agent-tokens", headers=H, json={"name": "one", "max_uses": 1}).json()["token"]
-    many = client.post("/api/agent-tokens", headers=H, json={"name": "tpl", "expires_in_hours": None}).json()["token"]
+    many = client.post("/api/agent-tokens", headers=H, json={"name": "tpl", "expires_in_hours": 24 * 365}).json()["token"]
     assert client.post("/api/agent/token-check", json={"token": many}).json()["reusable"] is True
     r = client.post("/api/agent/token-check", json={"token": one}).json()
     assert r["valid"] is True and r["reusable"] is False

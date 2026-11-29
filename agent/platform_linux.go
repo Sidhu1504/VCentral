@@ -20,6 +20,8 @@ const (
 
 func defaultConfigPath() string { return "/etc/vcentral-agent/agent.json" }
 
+func taskDir() string { return "/var/lib/vcentral-agent/tasks" }
+
 func installBinPath() string { return linuxBinPath }
 
 func isAdmin() bool { return os.Geteuid() == 0 }
@@ -63,7 +65,8 @@ func stopService() {
 }
 
 func installService() error {
-	if err := os.WriteFile(unitPath, []byte(unitFile), 0o644); err != nil {
+	// Durable write: an empty unit file left by a power cut is what systemd reports as "masked".
+	if err := writeFileDurable(unitPath, []byte(unitFile), 0o644); err != nil {
 		return err
 	}
 	if err := systemctl("daemon-reload"); err != nil {

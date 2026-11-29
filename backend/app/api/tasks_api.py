@@ -14,10 +14,11 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from .. import signing
-from ..scriptvars import VariableError, find as find_variables, render
+from ..scriptvars import VariableError, find as find_variables, render, unsafe_placements
 from ..starter_scripts import STARTER_SCRIPTS
 from ..audit import audit
 from ..db import get_db, iso, utcnow
+from ..runtime import runtime
 from ..models import Schedule, Script, Task, TaskRun, User
 from ..security import require_admin, require_operator, require_viewer
 from ..tasks import (FINISHED, TaskError, cancel_task, create_task, create_update_task, next_fire, preview,
@@ -42,7 +43,7 @@ def _digest(*parts: str | None) -> str:
 
 class Targets(BaseModel):
     vm_ids: list[int] | None = Field(None, max_length=5000)
-    os_family: str | None = Field(None, pattern="^(linux|windows)$")
+    os_family: str | None = Field(None, pattern="^(linux|windows|bsd)$")
     critical: bool = False
     search: str | None = Field(None, max_length=255)
     only_online: bool = False
@@ -79,7 +80,8 @@ def run_out(r: TaskRun, with_output: bool = False) -> dict:
     d = {"id": r.id, "task_id": r.task_id, "vm_id": r.vm_id, "vm_name": r.vm_name, "os_family": r.os_family,
          "status": r.status, "exit_code": r.exit_code, "error": r.error, "cancel_requested": r.cancel_requested,
          "created_at": iso(r.created_at), "sent_at": iso(r.sent_at), "started_at": iso(r.started_at),
-         "finished_at": iso(r.finished_at), "output_size": len(r.output or ""), "output_truncated": r.output_truncated}
+         "finished_at": iso(r.finished_at), "output_size": len(r.output or ""), "output_truncated": r.output_truncated,
+         "reboot_required": "VCENTRAL_REBOOT_REQUIRED=1" in (r.output or "")}
     if with_output:
         d["output"] = r.output or ""
     return d
@@ -88,7 +90,15 @@ def run_out(r: TaskRun, with_output: bool = False) -> dict:
 def task_out(t: Task, runs: list[TaskRun], with_scripts: bool) -> dict:
     d = {"id": t.id, "name": t.name, "kind": t.kind, "created_by": t.created_by, "created_at": iso(t.created_at),
          "expires_at": iso(t.expires_at), "timeout_seconds": t.timeout_seconds, "script_id": t.script_id,
-         "schedule_id": t.schedule_id, "targets": t.targets, **summarize(runs)}
+         "schedule_id": t.schedule_id, "targets": t.targets, **summarize(runs),
+         "purpose": t.purpose or "script", "approval": t.approval, "approved_by": t.approved_by,
+         "approval_note": t.approval_note, "not_before": iso(t.not_before), "options": t.options, "files": t.files}
+    if t.approval == "pending":
+        d["state"] = "awaiting_approval"
+    elif t.approval == "rejected":
+        d["state"] = "rejected"
+    elif t.not_before and t.not_before > utcnow() and d["state"] == "running":
+        d["state"] = "scheduled"
     if with_scripts:
         d["linux_script"], d["windows_script"] = t.linux_script, t.windows_script
     return d
@@ -206,6 +216,30 @@ def cancel(task_id: int, request: Request, db: Session = Depends(get_db), user: 
     return {"cancelled": n}
 
 
+class DeleteTasksIn(BaseModel):
+    task_ids: list[int] = Field(..., min_length=1, max_length=1000)
+
+
+@router.post("/tasks/delete")
+def delete_tasks(body: DeleteTasksIn, request: Request, db: Session = Depends(get_db), user: User = Depends(require_admin)):
+    """Delete finished tasks with their per-VM results. Tasks still running must be cancelled first."""
+    tasks = list(db.scalars(select(Task).where(Task.id.in_(body.task_ids))))
+    if not tasks:
+        raise HTTPException(404, "Task not found")
+    active = set(db.scalars(select(TaskRun.task_id).where(TaskRun.task_id.in_([t.id for t in tasks]),
+                                                         TaskRun.status.not_in(FINISHED))))
+    deletable = [t for t in tasks if t.id not in active]
+    if not deletable:
+        raise HTTPException(409, "These tasks are still running on some VMs. Cancel them first, then delete.")
+    ids = [t.id for t in deletable]
+    db.execute(delete(TaskRun).where(TaskRun.task_id.in_(ids)))
+    db.execute(delete(Task).where(Task.id.in_(ids)))
+    audit(db, request, user.username, "task_delete", target=deletable[0].name if len(ids) == 1 else f"{len(ids)} tasks",
+          task_ids=ids[:100])
+    db.commit()
+    return {"deleted": len(ids), "skipped_running": len(tasks) - len(ids)}
+
+
 class RerunIn(BaseModel):
     only_failed: bool = True
 
@@ -217,7 +251,8 @@ def rerun(task_id: int, body: RerunIn, request: Request, db: Session = Depends(g
     task = db.get(Task, task_id)
     if task is None or task.kind != "script":
         raise HTTPException(404, "Task not found")
-    if task.script_id is None and user.role != "admin":
+    purpose = task.purpose or "script"
+    if purpose == "script" and task.script_id is None and user.role != "admin":
         raise HTTPException(403, "Only admins can re-run ad-hoc scripts")
     runs = list(db.scalars(select(TaskRun).where(TaskRun.task_id == task.id)))
     wanted = {"failed", "timeout", "lost", "expired", "cancelled"} if body.only_failed else set(FINISHED) | {"succeeded"}
@@ -225,9 +260,12 @@ def rerun(task_id: int, body: RerunIn, request: Request, db: Session = Depends(g
     if not vm_ids:
         raise HTTPException(400, "Nothing to re-run")
     try:
+        # Patches and software installs keep their options / files and need approval again.
         new = create_task(db, name=f"{task.name} (re-run)", created_by=user.username, targets={"vm_ids": vm_ids},
                           linux_script=task.linux_script, windows_script=task.windows_script,
-                          timeout=task.timeout_seconds, script_id=task.script_id)
+                          timeout=task.timeout_seconds, script_id=task.script_id, purpose=purpose,
+                          options=task.options, files=task.files,
+                          needs_approval=purpose != "script" and bool(runtime()["approval_required"]))
     except TaskError as exc:
         db.rollback()
         raise HTTPException(400, str(exc))
@@ -288,6 +326,11 @@ def list_scripts(db: Session = Depends(get_db), _: User = Depends(require_operat
 def _check_script(db: Session, body: ScriptIn, script_id: int | None = None) -> None:
     if not (body.linux_script or "").strip() and not (body.windows_script or "").strip():
         raise HTTPException(400, "Enter a Linux and/or a Windows script")
+    problems = unsafe_placements(body.linux_script, "bash") + unsafe_placements(body.windows_script, "powershell")
+    if problems:
+        raise HTTPException(400, "Unsafe use of {{variables}}: " + "; ".join(problems[:5]) +
+                            ". A value could then run as code. Put the variable on its own (vCentral quotes it), or assign it "
+                            "to a shell variable first: NAME={{NAME}} and use \"$NAME\".")
     clash = db.scalar(select(Script).where(func.lower(Script.name) == body.name.strip().lower()))
     if clash and clash.id != script_id:
         raise HTTPException(409, "A script with this name already exists")
@@ -330,6 +373,9 @@ def _import(db: Session, items: list[ScriptIn], replace: bool, username: str) ->
     for item in items:
         if not (item.linux_script or "").strip() and not (item.windows_script or "").strip():
             skipped.append(item.name)
+            continue
+        if unsafe_placements(item.linux_script, "bash") or unsafe_placements(item.windows_script, "powershell"):
+            skipped.append(item.name)  # unsafe {{variable}} placement; fix and import again
             continue
         existing = db.scalar(select(Script).where(func.lower(Script.name) == item.name.strip().lower()))
         if existing and not replace:

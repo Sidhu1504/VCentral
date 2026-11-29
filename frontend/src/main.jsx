@@ -24,6 +24,10 @@ import Schedules from './pages/Schedules'
 import Owners from './pages/Owners'
 import Reports from './pages/Reports'
 import Infrastructure from './pages/Infrastructure'
+import Vulnerabilities from './pages/Vulnerabilities'
+import Software from './pages/Software'
+import Approvals from './pages/Approvals'
+import DeepDive from './pages/DeepDive'
 
 function Root() {
   const { user, can } = useAuth()
@@ -35,8 +39,10 @@ function Root() {
       <Route element={<AppLayout />}>
         <Route index element={<Dashboard />} />
         <Route path="vms" element={<VMs />} />
+        <Route path="deep-dive" element={<DeepDive />} />
         <Route path="vms/:id" element={<VMDetail />} />
         <Route path="infrastructure" element={<Infrastructure />} />
+        <Route path="vulnerabilities" element={<Vulnerabilities />} />
         <Route path="network" element={<Network />} />
         <Route path="agents" element={<Agents />} />
         <Route path="onboarding" element={<Onboarding />} />
@@ -46,6 +52,8 @@ function Root() {
         <Route path="tasks/:id" element={<TaskDetail />} />
         {can('admin', 'operator') && <Route path="scripts" element={<Scripts />} />}
         {can('admin', 'operator') && <Route path="schedules" element={<Schedules />} />}
+        {can('admin', 'operator') && <Route path="software" element={<Software />} />}
+        <Route path="approvals" element={<Approvals />} />
         <Route path="activity" element={<Activity />} />
         {can('admin') && <Route path="audit" element={<Audit />} />}
         {can('admin') && <Route path="users" element={<Users />} />}

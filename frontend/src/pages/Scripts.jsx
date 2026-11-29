@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { App, Button, Card, Dropdown, Form, Input, InputNumber, List, Modal, Popconfirm, Radio, Space, Table, Tag, Tooltip, Typography } from 'antd'
+import { App, Button, Card, Dropdown, Form, Input, InputNumber, List, Modal, Popconfirm, Radio, Space, Tag, Tooltip, Typography } from 'antd'
+import Table from '../components/ResizableTable'
 import { AppstoreAddOutlined, DownloadOutlined, DownOutlined, ImportOutlined, PlusOutlined, UploadOutlined } from '@ant-design/icons'
 import { api } from '../api'
 import { useAuth } from '../auth'

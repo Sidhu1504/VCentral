@@ -40,21 +40,26 @@ type taskPayload struct {
 	Path      string `json:"path"`
 	SHA256    string `json:"sha256"`
 	Size      int64  `json:"size"`
+	// script: files to download before the script runs (installers, packages). The script runs in the folder
+	// holding them, with VCENTRAL_FILES_DIR and VCENTRAL_FILE_1, VCENTRAL_FILE_2, ... set to their full paths.
+	Files []taskFile `json:"files,omitempty"`
 }
 
 // TaskRunner checks and runs tasks sent by the server. A task runs only if it is signed with the key this agent
 // trusts, is addressed to this agent, has not expired and has not run before.
 type TaskRunner struct {
-	mu        sync.Mutex
-	client    *Client
-	cfg       *Config
-	cfgPath   string
-	dir       string
-	running   map[int64]chan struct{} // close to cancel
-	executed  map[int64]time.Time
-	slots     chan struct{}
-	restart   chan struct{}
-	keyWarned bool
+	mu       sync.Mutex
+	client   *Client
+	cfg      *Config
+	cfgPath  string
+	dir      string
+	running  map[int64]chan struct{} // close to cancel
+	executed map[int64]time.Time
+	slots    chan struct{}
+	restart  chan struct{}
+	// signalled when a script task finished, so the run loop sends a fresh inventory soon
+	inventorySoon chan struct{}
+	keyWarned     bool
 }
 
 func newTaskRunner(client *Client, cfg *Config, cfgPath string) *TaskRunner {
@@ -63,8 +68,15 @@ func newTaskRunner(client *Client, cfg *Config, cfgPath string) *TaskRunner {
 		dir = taskDir()
 	}
 	r := &TaskRunner{client: client, cfg: cfg, cfgPath: cfgPath, dir: dir, running: map[int64]chan struct{}{},
-		executed: map[int64]time.Time{}, slots: make(chan struct{}, maxParallelTasks), restart: make(chan struct{}, 1)}
+		executed: map[int64]time.Time{}, slots: make(chan struct{}, maxParallelTasks), restart: make(chan struct{}, 1),
+		inventorySoon: make(chan struct{}, 1)}
 	r.loadExecuted()
+	// Files of runs interrupted by a crash or power cut (no task is running yet).
+	if old, err := filepath.Glob(filepath.Join(dir, "run-*-files")); err == nil {
+		for _, d := range old {
+			_ = os.RemoveAll(d)
+		}
+	}
 	return r
 }
 
@@ -123,17 +135,7 @@ func (r *TaskRunner) Handle(resp *ReportResponse) {
 	r.mu.Lock()
 	cfg := r.cfg
 	r.mu.Unlock()
-	if resp.TaskPublicKey != "" && cfg.TaskKey == "" {
-		cfg.TaskKey = resp.TaskPublicKey // trust on first use, over the pinned and authenticated connection
-		if err := saveConfig(r.cfgPath, cfg); err != nil {
-			log.Printf("could not save the task key: %v", err)
-		} else {
-			log.Printf("stored the server's task signing key")
-		}
-	} else if resp.TaskPublicKey != "" && resp.TaskPublicKey != cfg.TaskKey && !r.keyWarned {
-		r.keyWarned = true
-		log.Printf("WARNING: the server's task signing key changed; tasks are refused until the agent is reinstalled")
-	}
+	r.learnTaskKey(cfg, resp.TaskPublicKey)
 	for _, t := range resp.Tasks {
 		p, err := r.verify(cfg, t)
 		if err != nil {
@@ -158,11 +160,52 @@ func (r *TaskRunner) Handle(resp *ReportResponse) {
 	}
 }
 
+// learnTaskKey stores the server's task public key the first time it is seen. Without a pin this is trust on first
+// use (over the authenticated connection); with a pin (install --task-key-fp) only the matching key is stored.
+// A different key later is never accepted.
+func (r *TaskRunner) learnTaskKey(cfg *Config, key string) {
+	if key == "" {
+		return
+	}
+	if cfg.TaskKey == "" {
+		if cfg.TaskKeyFP != "" {
+			if err := checkTaskKey(cfg.TaskKeyFP, key); err != nil {
+				if !r.keyWarned {
+					r.keyWarned = true
+					log.Printf("WARNING: %v; tasks are refused", err)
+				}
+				return
+			}
+		}
+		cfg.TaskKey = key
+		if err := saveConfig(r.cfgPath, cfg); err != nil {
+			log.Printf("could not save the task key: %v", err)
+		} else if cfg.TaskKeyFP != "" {
+			log.Printf("stored the server's task signing key (matches the pinned fingerprint)")
+		} else {
+			log.Printf("stored the server's task signing key")
+		}
+		return
+	}
+	if key != cfg.TaskKey && !r.keyWarned {
+		r.keyWarned = true
+		log.Printf("WARNING: the server's task signing key changed; tasks are refused until the agent is reinstalled")
+	}
+}
+
 // verify returns the payload only if it is authentic. A payload with a valid signature that fails another check
 // is also returned (with the error) so the refusal can be reported.
 func (r *TaskRunner) verify(cfg *Config, t SignedTask) (*taskPayload, error) {
 	if cfg.TaskKey == "" {
+		if cfg.TaskKeyFP != "" {
+			return nil, errors.New("no task signing key matching the pinned fingerprint (--task-key-fp)")
+		}
 		return nil, errors.New("no task signing key yet")
+	}
+	if cfg.TaskKeyFP != "" {
+		if err := checkTaskKey(cfg.TaskKeyFP, cfg.TaskKey); err != nil {
+			return nil, fmt.Errorf("stored task key refused: %v", err)
+		}
 	}
 	key, err := base64.StdEncoding.DecodeString(cfg.TaskKey)
 	if err != nil || len(key) != ed25519.PublicKeySize {
@@ -265,7 +308,65 @@ func (b *outputBuffer) take() string {
 	return s
 }
 
+// afterScript: a script may have installed or removed software and updates, so the cached pending-updates
+// result is stale. Forget it and ask the run loop to send a fresh inventory soon.
+func (r *TaskRunner) afterScript() {
+	pendingUpdates.invalidate()
+	select {
+	case r.inventorySoon <- struct{}{}:
+	default:
+	}
+}
+
+// filesDir is the private folder holding the files attached to a run.
+func (r *TaskRunner) filesDir(id int64) string {
+	return filepath.Join(r.dir, fmt.Sprintf("run-%d-files", id))
+}
+
+// fetchFiles downloads the files attached to a run into a new private folder. Progress lines go to out and
+// are sent to vCentral every few seconds (which is also when a cancel from vCentral is noticed).
+func (r *TaskRunner) fetchFiles(p *taskPayload, out *outputBuffer, cancel <-chan struct{}) (string, []string, error) {
+	dir := r.filesDir(p.RunID)
+	_ = os.RemoveAll(dir)
+	if err := os.MkdirAll(r.dir, 0o700); err != nil {
+		return "", nil, err
+	}
+	// Only root / SYSTEM and Administrators can read it (on Windows it inherits the ACL of %ProgramData%\vCentral,
+	// which includes SYSTEM, so msiexec and installers running as SYSTEM can read the files).
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return "", nil, err
+	}
+	_ = os.Chmod(dir, 0o700)
+	// Windows: refuse to put files a SYSTEM script will run into a folder someone else owns or can write to.
+	if err := verifyPrivateDir(dir); err != nil {
+		return dir, nil, err
+	}
+	stopPump, pumpDone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(pumpDone)
+		ticker := time.NewTicker(progressEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPump:
+				return
+			case <-ticker.C:
+				if chunk := out.take(); chunk != "" {
+					if cancelled, err := r.currentClient().TaskProgress(p.RunID, chunk); err == nil && cancelled {
+						r.cancel(p.RunID)
+					}
+				}
+			}
+		}
+	}()
+	paths, err := downloadTaskFiles(r.currentClient(), dir, p.Files, out, cancel)
+	close(stopPump)
+	<-pumpDone
+	return dir, paths, err
+}
+
 func (r *TaskRunner) runScript(p *taskPayload) {
+	defer r.afterScript()
 	cmd, path, err := prepareScript(r.dir, p.RunID, p.Shell, p.Script)
 	if err != nil {
 		r.finish(p.RunID, TaskResult{Error: "could not start: " + err.Error()})
@@ -273,19 +374,51 @@ func (r *TaskRunner) runScript(p *taskPayload) {
 	}
 	defer os.Remove(path)
 	out := &outputBuffer{}
-	cmd.Stdout, cmd.Stderr = out, out
 	cancel := make(chan struct{})
 	r.mu.Lock()
 	r.running[p.RunID] = cancel
 	r.mu.Unlock()
 	defer r.cancel(p.RunID)
 
+	if len(p.Files) > 0 {
+		go func() { _, _ = r.currentClient().TaskProgress(p.RunID, "") }() // tells vCentral it started now
+		dir, paths, err := r.fetchFiles(p, out, cancel)
+		if dir != "" {
+			defer func() {
+				if err := removeAllRetry(dir); err != nil {
+					log.Printf("task %d: could not delete %s: %v", p.RunID, dir, err)
+				}
+			}()
+		}
+		if err != nil {
+			res := TaskResult{Output: out.take()}
+			if errors.Is(err, errDownloadCancelled) {
+				res.Cancelled = true
+			} else {
+				res.Error = err.Error()
+			}
+			r.finish(p.RunID, res)
+			return
+		}
+		cmd.Dir = dir
+		cmd.Env = append(cmd.Env, "VCENTRAL_FILES_DIR="+dir)
+		for i, fp := range paths {
+			cmd.Env = append(cmd.Env, fmt.Sprintf("VCENTRAL_FILE_%d=%s", i+1, fp))
+		}
+	}
+	if p.Shell == "bash" && filepath.Base(cmd.Path) == "sh" {
+		fmt.Fprintln(out, "[vCentral: bash is not installed here; running the script with /bin/sh]")
+	}
+	cmd.Stdout, cmd.Stderr = out, out
+
 	if err := cmd.Start(); err != nil {
 		r.finish(p.RunID, TaskResult{Error: "could not start: " + err.Error()})
 		return
 	}
-	log.Printf("running task %d (%s, timeout %ds)", p.RunID, p.Shell, p.Timeout)
-	go func() { _, _ = r.currentClient().TaskProgress(p.RunID, "") }() // tells vCentral it started now
+	log.Printf("running task %d (%s, timeout %ds, %d file(s))", p.RunID, p.Shell, p.Timeout, len(p.Files))
+	if len(p.Files) == 0 {
+		go func() { _, _ = r.currentClient().TaskProgress(p.RunID, "") }() // tells vCentral it started now
+	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	timeout := time.Duration(p.Timeout) * time.Second

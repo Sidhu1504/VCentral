@@ -12,7 +12,8 @@ from ..agents import certificate_fingerprint, new_secret, sha256_hex
 from ..audit import audit
 from ..config import get_settings
 from ..db import get_db, iso, utcnow
-from ..guestops import PushError, platform_for, start_push
+from ..guestops import PushError, platform_for, start_push, task_key_fingerprint
+from ..installhelp import explain
 from ..models import VM, EnrollmentToken, NotificationLog, PushJob, User
 from ..notify import chat_configured, email_configured
 from ..onboarding import get_policy, is_unmanaged, run_digest
@@ -25,11 +26,13 @@ router = APIRouter(prefix="/api", tags=["onboarding"])
 class PushIn(BaseModel):
     username: str = Field(min_length=1, max_length=128)
     password: str = Field(min_length=1, max_length=512)
+    pin: bool = True  # False: agent trusts the VM's certificate store instead (for VMs behind HTTPS inspection)
 
 
 def job_out(j: PushJob) -> dict:
     return {"id": j.id, "vm_id": j.vm_id, "status": j.status, "requested_by": j.requested_by, "guest_user": j.guest_user,
             "steps": j.steps, "error": j.error, "output": j.output, "created_at": iso(j.created_at),
+            "help": j.help or (explain(j.error, j.output) if j.status == "failed" else None), "pinned": j.pinned,
             "finished_at": iso(j.finished_at)}
 
 
@@ -64,11 +67,13 @@ def push(vm_id: int, body: PushIn, request: Request, db: Session = Depends(get_d
         raise HTTPException(400, str(exc))
     if db.scalar(select(PushJob).where(PushJob.vm_id == vm.id, PushJob.status.in_(("queued", "running")))):
         raise HTTPException(409, "An installation is already running for this VM")
-    job = PushJob(vm_id=vm.id, requested_by=user.username, guest_user=body.username.strip(), status="queued", steps=[])
+    job = PushJob(vm_id=vm.id, requested_by=user.username, guest_user=body.username.strip(), status="queued", steps=[],
+                  pinned=body.pin)
     db.add(job)
-    audit(db, request, user.username, "agent_push", target=vm.name, guest_user=body.username.strip())
+    audit(db, request, user.username, "agent_push", target=vm.name, guest_user=body.username.strip(),
+          **({} if body.pin else {"certificate_pinning": False}))
     db.commit()
-    start_push(job.id, body.username.strip(), body.password, server_url(request))
+    start_push(job.id, body.username.strip(), body.password, server_url(request), pin=body.pin)
     return job_out(job)
 
 
@@ -77,15 +82,15 @@ def install_command(vm_id: int, request: Request, db: Session = Depends(get_db),
     vm = _vm(db, vm_id)
     token = new_secret("vct_")
     db.add(EnrollmentToken(name=f"{vm.name} (by {user.username})"[:128], token_hash=sha256_hex(token), prefix=token[:10],
-                           created_by=user.username, max_uses=1, expires_at=utcnow() + timedelta(hours=24)))
+                           created_by=user.username, max_uses=1, vm_id=vm.id, expires_at=utcnow() + timedelta(hours=24)))
     audit(db, request, user.username, "agent_install_command", target=vm.name)
     db.commit()
     try:
         platform = platform_for(vm)
     except PushError:
         platform = None
-    return {"token": token, "fingerprint": certificate_fingerprint(), "server": server_url(request),
-            "platform": platform, "os_family": vm.os_family, "expires_in_hours": 24}
+    return {"token": token, "fingerprint": certificate_fingerprint(), "task_key_fp": task_key_fingerprint(),
+            "server": server_url(request), "platform": platform, "os_family": vm.os_family, "expires_in_hours": 24}
 
 
 @router.get("/vms/{vm_id}/push-jobs")

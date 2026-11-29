@@ -217,3 +217,24 @@ def test_push_as_sudo_user(client):
     job = wait_job(client, client.post(f"/api/vms/{vm_id('db01')}/push", headers=H, json={"username": "ubuntu", "password": "x"}).json()["id"])
     assert job["status"] == "failed" and "may not use sudo" in job["error"]
     assert FakeGuest.calls[-1][0] == "rmdir"
+
+
+def test_install_error_explanations(monkeypatch):
+    from app import installhelp
+    err = ('The installer exited with code 1: error: could not enroll with https://192.168.14.140: Post '
+           '"https://192.168.14.140/api/agent/enroll": server certificate (sha256 2ac87541b132f063…) does not match '
+           'the pinned fingerprint; if the vCentral certificate was replaced, re-run install with the new fingerprint')
+    monkeypatch.setattr(installhelp, "certificate_fingerprint", lambda: "aa" * 32)
+    # vCentral serves its pinned certificate, the VM saw another one: HTTPS inspection on the VM's side.
+    monkeypatch.setattr(installhelp, "served_fingerprint", lambda url: "aa" * 32)
+    h = installhelp.explain(err, None, "https://192.168.14.140")
+    assert "intercepting HTTPS" in h["title"] and h["retry_unpinned"] and "192.168.14.140" in h["fix"][0]
+    # nginx still serves an old certificate: reload nginx.
+    monkeypatch.setattr(installhelp, "served_fingerprint", lambda url: "2ac87541b132f063" + "0" * 48)
+    h = installhelp.explain(err, None, "https://192.168.14.140")
+    assert "reload nginx" in h["fix"][0] and not h["retry_unpinned"]
+
+    assert "sudo is broken" in installhelp.explain("exit 1", "/etc/sudoers.d/x:1:35: missing line terminator at end of file")["title"]
+    assert "cannot reach" in installhelp.explain("error: dial tcp 192.168.14.140:443: i/o timeout")["title"]
+    assert "login" in installhelp.explain("InvalidGuestLogin: Failed to authenticate with the guest operating system")["title"]
+    assert installhelp.explain("something nobody has seen before") is None

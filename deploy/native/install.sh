@@ -11,7 +11,7 @@
 #                                              set VCENTRAL_PREFIX to a writable folder)
 set -euo pipefail
 
-VCENTRAL_VERSION=0.7.0
+VCENTRAL_VERSION=0.10.0
 PREFIX=${VCENTRAL_PREFIX:-/opt/vcentral}
 CONF_DIR=/etc/vcentral
 ENV_FILE=$CONF_DIR/vcentral.env
@@ -152,7 +152,7 @@ build() {
 
   log "Building the agents (Linux, Windows, legacy Windows)"
   (cd "$PREFIX/agent" && PATH="$TOOLS/go/bin:$PATH" GOPATH="$TOOLS/gopath" GOCACHE="$TOOLS/gocache" \
-     GOFLAGS=-modcacherw GOTOOLCHAIN=local ./build.sh "$PREFIX/agent-bin" "$VCENTRAL_VERSION" "$TOOLS/go1.20/bin/go")
+     GOFLAGS=-modcacherw GOTOOLCHAIN=local ./build.sh "$PREFIX/agent-bin" "" "$TOOLS/go1.20/bin/go")
 }
 
 env_value() { grep -E "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2-; }
@@ -276,5 +276,5 @@ Logs:     journalctl -u vcentral-api -u vcentral-worker -f
 Config:   $ENV_FILE   (after editing: sudo systemctl restart vcentral-api vcentral-worker)
 EOF
 if [ -z "$(env_value VCENTRAL_ADMIN_PASSWORD)" ]; then
-  echo "No admin password was set; find the generated one with: sudo journalctl -u vcentral-api | grep 'initial admin'"
+  echo "No admin password was set; the generated one is in: sudo cat /var/lib/vcentral/initial-admin-password (delete it after the first sign-in)"
 fi

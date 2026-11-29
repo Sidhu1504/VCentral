@@ -9,8 +9,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-OUT=$(mkdir -p "${1:?usage: build.sh OUTDIR [VERSION] [GO120]}" && cd "$1" && pwd)
-VERSION=${2:-dev}
+OUT=$(mkdir -p "${1:?usage: build.sh OUTDIR [VERSION (default: agent/VERSION)] [GO120]}" && cd "$1" && pwd)
+# The agent has its own version (agent/VERSION): bump it only when agent code changes, so vCentral
+# upgrades that do not touch the agent do not ask every VM to update its agent.
+VERSION=${2:-$(tr -d "[:space:]" < VERSION)}
 [[ "$VERSION" =~ ^[0-9A-Za-z._+-]+$ ]] || { echo "Invalid agent version '$VERSION' (letters, digits, . _ + - only)" >&2; exit 1; }
 GO=${GO:-go}
 GO120=${3:-}
@@ -27,6 +29,8 @@ echo "Building vCentral agent $VERSION into $OUT"
 build "$GO" linux amd64 linux-amd64
 build "$GO" linux 386 linux-386
 build "$GO" linux arm64 linux-arm64
+build "$GO" freebsd amd64 freebsd-amd64 # also pfSense and OPNsense
+build "$GO" freebsd arm64 freebsd-arm64
 build "$GO" windows amd64 windows-amd64
 build "$GO" windows 386 windows-386
 if [ -n "$GO120" ]; then

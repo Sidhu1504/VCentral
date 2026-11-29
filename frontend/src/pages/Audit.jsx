@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { Alert, Card, Input, Space, Table, Tag } from 'antd'
+import { Alert, Card, Input, Space, Tag } from 'antd'
+import Table from '../components/ResizableTable'
 import { api } from '../api'
 import { fmtDate } from '../format'
 import PageHeader from '../components/PageHeader'

@@ -1,4 +1,4 @@
-ARG VCENTRAL_VERSION=0.7.0
+ARG VCENTRAL_VERSION=0.10.0
 
 # --- build the web UI -------------------------------------------------------------------------
 FROM node:20.18.0-alpine AS ui
@@ -12,13 +12,12 @@ RUN npm run build
 # Go 1.20 is the last release that runs on Windows Server 2008 R2 / 2012 / 2012 R2 ("windows-legacy").
 FROM golang:1.20.14 AS go120
 FROM golang:1.23.2 AS agent
-ARG VCENTRAL_VERSION
 COPY --from=go120 /usr/local/go /usr/local/go120
 WORKDIR /src/agent
 COPY agent/go.mod agent/go.sum ./
 RUN go mod download
 COPY agent/ ./
-RUN ./build.sh /out "$VCENTRAL_VERSION" /usr/local/go120/bin/go
+RUN ./build.sh /out "" /usr/local/go120/bin/go
 
 # --- API + worker image -----------------------------------------------------------------------
 FROM python:3.12.7-slim
@@ -33,7 +32,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY backend/app ./app
 COPY --from=ui /ui/dist ./static
 COPY --from=agent /out ./agent-bin
-RUN useradd --system --uid 10001 vcentral
+RUN useradd --system --uid 10001 vcentral && mkdir -p /var/lib/vcentral/software && chown -R vcentral /var/lib/vcentral
 USER vcentral
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \

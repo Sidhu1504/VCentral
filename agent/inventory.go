@@ -2,7 +2,10 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -41,9 +44,12 @@ type Interface struct {
 }
 
 type Software struct {
-	Name      string `json:"name"`
-	Version   string `json:"version"`
-	Publisher string `json:"publisher,omitempty"`
+	Name          string `json:"name"`
+	Version       string `json:"version"`
+	Publisher     string `json:"publisher,omitempty"`
+	Source        string `json:"source,omitempty"`         // Linux: source package name
+	SourceVersion string `json:"source_version,omitempty"` // Linux (dpkg): source package version
+	Arch          string `json:"arch,omitempty"`
 }
 
 type Service struct {
@@ -72,7 +78,10 @@ type Inventory struct {
 	Software   []Software      `json:"software"`
 	Services   []Service       `json:"services"`
 	Ports      []ListeningPort `json:"listening_ports"`
-	Errors     []string        `json:"errors,omitempty"` // parts that could not be collected
+	OSRelease  *OSRelease      `json:"os_release,omitempty"`
+	Updates    *Updates        `json:"updates,omitempty"`    // pending updates (last finished check)
+	Appliances []Appliance     `json:"appliances,omitempty"` // firewall / SIEM products recognised (Linux, FreeBSD)
+	Errors     []string        `json:"errors,omitempty"`     // parts that could not be collected
 }
 
 func collectFacts() Facts {
@@ -122,9 +131,19 @@ func collectInventory() *Inventory {
 	if inv.Services, err = services(); err != nil {
 		inv.Errors = append(inv.Errors, "services: "+err.Error())
 	}
-	if inv.Ports, err = listeningPorts(); err != nil {
+	if runtime.GOOS == "freebsd" {
+		inv.Ports, err = sockstatPorts() // gopsutil needs lsof there, which is not installed by default
+	} else {
+		inv.Ports, err = listeningPorts()
+	}
+	if err != nil {
 		inv.Errors = append(inv.Errors, "ports: "+err.Error())
 	}
+	inv.OSRelease = osRelease()
+	if runtime.GOOS != "windows" {
+		inv.Appliances = detectAppliances("/")
+	}
+	inv.Updates = pendingUpdates.get(inv.Software)
 	return inv
 }
 
@@ -223,21 +242,62 @@ func listeningPorts() ([]ListeningPort, error) {
 
 // runCommand runs a helper tool with a timeout and a stable (English) locale.
 func runCommand(timeout time.Duration, name string, args ...string) ([]string, error) {
+	lines, _, err := runCommandCode(timeout, name, args...)
+	if err != nil {
+		return nil, err
+	}
+	return lines, nil
+}
+
+// runCommandCode is runCommand for tools whose exit code carries meaning (e.g. `dnf check-update` exits 100
+// when updates are available). A non-zero exit returns the output, the exit code and an error that includes the
+// end of stderr; code is -1 if the tool could not be started or timed out.
+func runCommandCode(timeout time.Duration, name string, args ...string) ([]string, int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	out, err := cmd.Output()
+	code := 0
 	if err != nil {
-		return nil, err
+		var ee *exec.ExitError
+		if ctx.Err() != nil || !errors.As(err, &ee) {
+			if ctx.Err() != nil {
+				err = fmt.Errorf("%s timed out after %s", name, timeout)
+			}
+			return nil, -1, err
+		}
+		code = ee.ExitCode()
 	}
+	lines := splitLines(string(out))
+	if code != 0 {
+		return lines, code, commandError(name, code, stderr.String())
+	}
+	return lines, 0, nil
+}
+
+// commandError describes a failed command with the last line(s) of its stderr.
+func commandError(name string, code int, stderr string) error {
+	msg := strings.TrimSpace(stderr)
+	if len(msg) > 300 {
+		msg = "..." + msg[len(msg)-300:]
+	}
+	if msg == "" {
+		return fmt.Errorf("%s exited with status %d", name, code)
+	}
+	return fmt.Errorf("%s exited with status %d: %s", name, code, msg)
+}
+
+func splitLines(out string) []string {
 	var lines []string
-	sc := bufio.NewScanner(strings.NewReader(string(out)))
+	sc := bufio.NewScanner(strings.NewReader(out))
 	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
 	for sc.Scan() {
 		if line := strings.TrimRight(sc.Text(), "\r"); line != "" {
 			lines = append(lines, line)
 		}
 	}
-	return lines, nil
+	return lines
 }

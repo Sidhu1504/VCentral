@@ -10,7 +10,8 @@ import (
 	"strconv"
 )
 
-// Inside %ProgramData%\vCentral, whose permissions (SYSTEM and Administrators only) are inherited.
+// Inside %ProgramData%\vCentral, whose permissions (SYSTEM and Administrators only) are inherited; checked by
+// verifyPrivateDir before anything is written there.
 func taskDir() string { return filepath.Join(dataDir(), "tasks") }
 
 func powershellPath() string {
@@ -26,6 +27,10 @@ func prepareScript(dir string, id int64, shell, script string) (*exec.Cmd, strin
 		return nil, "", fmt.Errorf("shell %q is not supported on Windows", shell)
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, "", err
+	}
+	// The script runs as SYSTEM: never write it where someone else could read or swap it.
+	if err := verifyPrivateDir(dir); err != nil {
 		return nil, "", err
 	}
 	path := filepath.Join(dir, fmt.Sprintf("task-%d.ps1", id))

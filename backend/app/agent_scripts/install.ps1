@@ -42,6 +42,7 @@ function Install-VCentralAgent {
         [Parameter(Mandatory = $true)][string]$Server,
         [Parameter(Mandatory = $true)][string]$Token,
         [string]$Fingerprint = '',
+        [string]$TaskKeyFp = '',   # SHA-256 of vCentral's task signing key: pinned instead of trusted on first use
         [switch]$Template
     )
     $ErrorActionPreference = 'Stop'
@@ -50,6 +51,7 @@ function Install-VCentralAgent {
 
     $cliArgs = @('install', '--server', $Server, '--token', $Token)
     if ($Fingerprint) { $cliArgs += @('--fingerprint', $Fingerprint) }
+    if ($TaskKeyFp) { $cliArgs += @('--task-key-fp', $TaskKeyFp) }
     if ($Template) { $cliArgs += '--template' }  # VM template: deployed VMs enroll themselves
     & $exe @cliArgs
     $code = $LASTEXITCODE

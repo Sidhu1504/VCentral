@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { Alert, Card, Input, Select, Space, Table, Tag } from 'antd'
+import { Alert, Card, Input, Select, Space, Tag } from 'antd'
+import Table from '../components/ResizableTable'
 import { api } from '../api'
 import { EVENT_KINDS, fmtDate } from '../format'
 import PageHeader from '../components/PageHeader'

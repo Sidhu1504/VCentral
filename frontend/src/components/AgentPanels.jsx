@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
-import { App, Button, Card, Descriptions, Empty, Input, Popconfirm, Select, Space, Table, Tabs, Tag, Tooltip, Typography } from 'antd'
+import { App, Button, Card, Descriptions, Empty, Input, Popconfirm, Select, Space, Tabs, Tag, Tooltip, Typography } from 'antd'
+import Table from './ResizableTable'
 import { CloudServerOutlined, ReloadOutlined } from '@ant-design/icons'
 import { api } from '../api'
 import { useAuth } from '../auth'
 import { fmtAgo, fmtDate, fmtGB, fmtMem, fmtUptime } from '../format'
 import { AgentStateTag, LinkVmModal } from '../pages/Agents'
+import { WakeButton } from './Tools'
 import { Link } from 'react-router-dom'
 import { OutputDrawer, RunStatusTag } from '../pages/TaskDetail'
 import InstallAgentModal from './InstallAgentModal'
@@ -38,7 +40,7 @@ export function NoAgentCard({ vm, onChanged }) {
   )
 }
 
-export function AgentCard({ agent, onChanged }) {
+export function AgentCard({ agent, vmPower, onChanged }) {
   const { can } = useAuth()
   const { message } = App.useApp()
   const [linking, setLinking] = useState(false)
@@ -62,6 +64,7 @@ export function AgentCard({ agent, onChanged }) {
       title={<Space>Agent <AgentStateTag state={agent.state} /></Space>}
       extra={can('admin', 'operator') && agent.state !== 'revoked' && (
         <Space size={4}>
+          {agent.state === 'offline' && agent.vm_id && vmPower === 'poweredOn' && <WakeButton vmId={agent.vm_id} onDone={onChanged} />}
           {agent.vm_id && (
             <Tooltip title="Run a script on this VM through the agent (bash as root on Linux, PowerShell as SYSTEM on Windows). The agent picks it up with its next report.">
               <Button size="small" type="primary" onClick={() => setRunning(true)}>Run</Button>

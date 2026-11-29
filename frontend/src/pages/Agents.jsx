@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
-import {
-  Alert, App, Button, Card, Collapse, Form, Input, InputNumber, Modal, Popconfirm, Radio, Segmented, Select, Space, Table, Tabs,
-  Tag, Tooltip, Typography,
-} from 'antd'
+import { Alert, App, Button, Card, Collapse, Form, Input, InputNumber, Modal, Popconfirm, Radio, Segmented, Select, Space, Tabs, Tag, Tooltip, Typography } from 'antd'
+import Table from '../components/ResizableTable'
+import { WakeButton } from '../components/Tools'
 import { DownloadOutlined, LinkOutlined, PlusOutlined } from '@ant-design/icons'
 import { api } from '../api'
 import { useAuth } from '../auth'
@@ -112,10 +111,12 @@ function UpdateAgentModal({ agent, info, onClose }) {
       )}
       <Typography.Text strong>{agent.can_self_update ? '2. By command, on the VM' : 'Run on the VM'}</Typography.Text>
       <Typography.Paragraph type="secondary">
-        {windows ? 'Paste into PowerShell opened with Run as administrator.' : 'Run as a user with sudo (needs curl and openssl).'}{' '}
+        {windows ? 'Paste into PowerShell opened with Run as administrator.'
+          : agent.os_family === 'bsd' ? 'Run as root in sh (on pfSense type sh first; the default shell is tcsh).'
+            : 'Run as a user with sudo (needs curl and openssl).'}{' '}
         No token or password for vCentral is needed. If you can't log in to the VM, use <i>Install agent</i> on its VM page (VMware Tools) instead.
       </Typography.Paragraph>
-      {block(windows ? cmd.windows : cmd.linux)}
+      {block(windows ? cmd.windows : agent.os_family === 'bsd' ? cmd.bsd : cmd.linux)}
       <Collapse ghost size="small" items={[{
         key: 'offline', label: 'No network access from the VM to vCentral? Update offline',
         children: (
@@ -194,11 +195,26 @@ function AgentsTab({ info }) {
         )}
       </Space>
       <Table
-        rowKey="id" size="small" loading={loading} dataSource={agents} scroll={{ x: 1000 }}
+        rowKey="id" size="small" loading={loading} dataSource={agents} scroll={{ x: 1250 }}
         pagination={{ pageSize: 50, hideOnSinglePage: true }}
         locale={{ emptyText: (state !== 'all' || linked || search) ? 'No agents match these filters.' : 'No agents yet. Install one from a VM page or the Onboarding page, or create an enrollment token and run the install command on a VM.' }}
         columns={[
-          { title: 'State', dataIndex: 'state', width: 100, render: (s) => <AgentStateTag state={s} /> },
+          {
+            title: 'State', dataIndex: 'state', width: 130,
+            render: (s, a) => (
+              <Space size={4} wrap>
+                <AgentStateTag state={s} />
+                {s === 'offline' && a.vm_power === 'poweredOn' && (a.vm_tools === 'asleep' || a.vm_tools === 'not_running') && (
+                  <Tooltip title="The VM is powered on but both the agent and VMware Tools went quiet: it is most likely asleep (Windows idle sleep). Use Wake up.">
+                    <Tag color="warning">asleep?</Tag>
+                  </Tooltip>
+                )}
+                {s === 'offline' && a.vm_power && a.vm_power !== 'poweredOn' && (
+                  <Tooltip title="The VM is powered off in vCenter, so the agent cannot report."><Tag>VM off</Tag></Tooltip>
+                )}
+              </Space>
+            ),
+          },
           { title: 'Hostname', dataIndex: 'hostname', width: 150, ellipsis: true },
           {
             title: 'VM', dataIndex: 'vm_name', width: 170, ellipsis: true,
@@ -206,7 +222,7 @@ function AgentsTab({ info }) {
               ? <Space size={4}><Link to={`/vms/${a.vm_id}`}>{v}</Link>{a.link_source === 'manual' && <Tooltip title="Linked by hand: never changed automatically"><LinkOutlined /></Tooltip>}</Space>
               : <Tooltip title="vCentral could not match this agent to a VM by BIOS UUID or MAC address. It still reports, but its data is not shown on any VM page. Use Link VM."><Tag color="warning">Not linked</Tag></Tooltip>),
           },
-          { title: 'OS', dataIndex: 'os_name', ellipsis: true, render: (v, a) => <Space size={6}><OsIcon family={a.os_family} />{v}</Space> },
+          { title: 'OS', dataIndex: 'os_name', width: 190, ellipsis: true, render: (v, a) => <Space size={6}><OsIcon family={a.os_family} />{v}</Space> },
           {
             title: 'Version', dataIndex: 'agent_version', width: 100,
             render: (v, a) => <Space size={4}>{v}{a.outdated && <Tooltip title={a.can_self_update ? 'A newer agent is available' : 'A newer agent is available. This version cannot update itself: use Update to get the command'}><Tag color="gold">old</Tag></Tooltip>}</Space>,
@@ -217,9 +233,10 @@ function AgentsTab({ info }) {
           },
           { title: <HelpLabel tip="When the agent registered with vCentral. Hover a value to see which enrollment token it used.">Enrolled</HelpLabel>, dataIndex: 'enrolled_at', width: 120, render: (v, a) => <Tooltip title={`Token: ${a.enrolled_with || '—'}`}>{fmtAgo(v)}</Tooltip> },
           ...(can('admin', 'operator') ? [{
-            title: '', key: 'actions', width: 270, fixed: 'right',
+            title: '', key: 'actions', width: 360, fixed: 'right',
             render: (_, a) => (
               <Space>
+                {a.state === 'offline' && a.vm_id && a.vm_power === 'poweredOn' && <WakeButton vmId={a.vm_id} onDone={load} />}
                 {a.outdated && a.state !== 'revoked' && (
                   <Tooltip title="Shows how to update this agent: automatically (version 0.4.0 and later) or with a command to run once on the VM.">
                     <Button size="small" type="primary" onClick={() => setUpdating(a)}>Update</Button>
@@ -258,7 +275,7 @@ function AgentsTab({ info }) {
 }
 
 const EXPIRY = [
-  { value: 24, label: '1 day' }, { value: 24 * 7, label: '7 days' }, { value: 24 * 30, label: '30 days' }, { value: 0, label: 'Never' },
+  { value: 24, label: '1 day' }, { value: 24 * 7, label: '7 days' }, { value: 24 * 30, label: '30 days' }, { value: 24 * 90, label: '90 days' },
 ]
 
 function CreateTokenModal({ fingerprint, onClose, onCreated }) {
@@ -273,9 +290,9 @@ function CreateTokenModal({ fingerprint, onClose, onCreated }) {
     const v = await form.validateFields()
     try {
       const t = await api.post('/api/agent-tokens', template
-        // Template tokens must keep working for every VM deployed later: unlimited uses, no expiry.
-        ? { name: v.name, expires_in_hours: null, max_uses: null }
-        : { name: v.name, expires_in_hours: v.expiry || null, max_uses: v.uses === 'one' ? 1 : v.uses === 'many' ? v.max_uses : null })
+        // Template tokens must keep working for every VM deployed later: unlimited uses, valid for a year (then make a new one).
+        ? { name: v.name, expires_in_hours: 24 * 365, max_uses: null }
+        : { name: v.name, expires_in_hours: v.expiry || 24 * 7, max_uses: v.uses === 'one' ? 1 : v.uses === 'many' ? v.max_uses : null })
       setCreated({ ...t, template })
       onCreated()
     } catch (e) {
@@ -311,8 +328,9 @@ function CreateTokenModal({ fingerprint, onClose, onCreated }) {
         </Form.Item>
         {template ? (
           <Typography.Paragraph type="secondary">
-            Template tokens never expire and can enroll any number of machines, because every VM deployed from the
-            template uses it on its first boot.
+            Template tokens are valid for a year and can enroll any number of machines, because every VM deployed from the
+            template uses it on its first boot. Replace the token in the template before it expires. For safety, an agent
+            enrolled with a reusable token never replaces a VM's existing agent: an admin links it on the Agents page.
           </Typography.Paragraph>
         ) : (
           <>

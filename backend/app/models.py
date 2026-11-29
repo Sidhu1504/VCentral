@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base, utcnow
@@ -21,6 +21,8 @@ class User(Base):
     must_change_password: Mapped[bool] = mapped_column(Boolean, default=False)
     token_version: Mapped[int] = mapped_column(Integer, default=0)  # bump to end all sessions
     pending_approval: Mapped[bool] = mapped_column(Boolean, default=False)  # signed up, waiting for an admin
+    failed_logins: Mapped[int] = mapped_column(Integer, default=0)  # consecutive wrong passwords (any address)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime)
 
@@ -80,6 +82,10 @@ class VM(Base):
 
     # Health: "critical" VMs must always be up; problems are re-evaluated every few seconds by the worker.
     critical: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_by: Mapped[str | None] = mapped_column(String(255), index=True)  # user in vCenter's creation event
+    created_by_checked: Mapped[bool] = mapped_column(Boolean, default=False)
+    patch_policy: Mapped[str] = mapped_column(String(12), default="auto")  # auto | allow | block (monitor only)
+    patch_exclude: Mapped[list | None] = mapped_column(JSON)  # package / KB patterns never updated by vCentral
     health: Mapped[str] = mapped_column(String(16), default="ok")  # ok|warning|critical
     problems: Mapped[list] = mapped_column(JSON, default=list)  # [{code, severity, message, since}]
 
@@ -151,6 +157,7 @@ class EnrollmentToken(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime)
     max_uses: Mapped[int | None] = mapped_column(Integer)  # None = unlimited
+    vm_id: Mapped[int | None] = mapped_column(Integer)  # one-time token made for this VM (may replace its agent)
     uses: Mapped[int] = mapped_column(Integer, default=0)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime)
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -192,6 +199,7 @@ class Agent(Base):
     inventory: Mapped[dict] = mapped_column(JSON, default=dict)
     inventory_at: Mapped[datetime | None] = mapped_column(DateTime)
     inventory_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    vuln_matched_at: Mapped[datetime | None] = mapped_column(DateTime)  # last CVE match of its inventory
 
 
 class AgentMetric(Base):
@@ -240,6 +248,8 @@ class PushJob(Base):
     steps: Mapped[list] = mapped_column(JSON, default=list)  # [{ts, message, ok}]
     error: Mapped[str | None] = mapped_column(Text)
     output: Mapped[str | None] = mapped_column(Text)  # installer output from the VM
+    help: Mapped[dict | None] = mapped_column(JSON)  # plain explanation of a failure (installhelp.py)
+    pinned: Mapped[bool] = mapped_column(Boolean, default=True)  # agent told to pin vCentral's certificate
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime)
 
@@ -276,6 +286,14 @@ class Task(Base):
     created_by: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime)
+    purpose: Mapped[str] = mapped_column(String(16), default="script")  # script | patch | software
+    options: Mapped[dict | None] = mapped_column(JSON)  # patch: {mode, reboot, exclude}; software: {package_id, action}
+    files: Mapped[list | None] = mapped_column(JSON)  # [{software_id, name, sha256, size}] downloaded by the agent first
+    not_before: Mapped[datetime | None] = mapped_column(DateTime)  # maintenance window start (UTC)
+    approval: Mapped[str | None] = mapped_column(String(16))  # None (not needed) | pending | approved | rejected
+    approved_by: Mapped[str | None] = mapped_column(String(64))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime)
+    approval_note: Mapped[str | None] = mapped_column(String(500))
 
 
 class TaskRun(Base):
@@ -297,6 +315,9 @@ class TaskRun(Base):
     output: Mapped[str] = mapped_column(Text, default="")
     output_truncated: Mapped[bool] = mapped_column(Boolean, default=False)
     error: Mapped[str | None] = mapped_column(Text)
+    # The signed payload, made when the task was created (or approved) by a logged-in user. Delivery only sends this,
+    # so rows written straight into the database can never make agents run anything.
+    signed: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime)
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
@@ -370,3 +391,101 @@ class SystemState(Base):
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     value: Mapped[dict] = mapped_column(JSON, default=dict)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+# -- vulnerability management ----------------------------------------------------------------------
+
+class VulnAdvisory(Base):
+    """One advisory from a feed (OSV record: Ubuntu / Debian CVE, Alma / Rocky / Red Hat security advisory)."""
+
+    __tablename__ = "vuln_advisories"
+
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)  # e.g. UBUNTU-CVE-2024-1234, ALSA-2024:1234
+    family: Mapped[str] = mapped_column(String(32), index=True)  # OSV ecosystem family: Ubuntu, Debian, AlmaLinux...
+    cves: Mapped[list] = mapped_column(JSON, default=list)
+    summary: Mapped[str | None] = mapped_column(Text)
+    severity: Mapped[str] = mapped_column(String(10), default="unknown")  # critical|high|medium|low|unknown
+    cvss: Mapped[float | None] = mapped_column(Float)
+    published: Mapped[datetime | None] = mapped_column(DateTime)
+    modified: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class CveInfo(Base):
+    """Cached public details of one CVE (NVD / OSV.dev / FIRST EPSS), fetched when someone opens it."""
+
+    __tablename__ = "cve_info"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)  # CVE-2024-1234
+    data: Mapped[dict] = mapped_column(JSON, default=dict)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class VulnAffected(Base):
+    """A package an advisory affects, in one distribution release, with the affected version ranges."""
+
+    __tablename__ = "vuln_affected"
+    __table_args__ = (Index("ix_vuln_affected_eco_pkg", "ecosystem", "package"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    advisory_id: Mapped[str] = mapped_column(ForeignKey("vuln_advisories.id", ondelete="CASCADE"), index=True)
+    ecosystem: Mapped[str] = mapped_column(String(80))  # e.g. Ubuntu:22.04:LTS, AlmaLinux:9
+    package: Mapped[str] = mapped_column(String(255))
+    ranges: Mapped[list] = mapped_column(JSON, default=list)  # [[introduced, fixed|None, last_affected|None], ...]
+    versions: Mapped[list | None] = mapped_column(JSON)  # explicit affected versions (only when there are no ranges)
+    severity: Mapped[str | None] = mapped_column(String(10))  # per-package severity, when the feed gives one
+
+
+class VulnFinding(Base):
+    """A vulnerability present on one VM (open), or that was and has been fixed."""
+
+    __tablename__ = "vuln_findings"
+    __table_args__ = (UniqueConstraint("vm_id", "key", name="uq_vuln_findings_vm_key"),
+                      Index("ix_vuln_findings_status_sev", "status", "severity"))
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    vm_id: Mapped[int] = mapped_column(ForeignKey("vms.id", ondelete="CASCADE"), index=True)
+    key: Mapped[str] = mapped_column(String(400))  # package|vulnerability id
+    vuln_id: Mapped[str] = mapped_column(String(80), index=True)  # CVE (or advisory / KB when there is no CVE)
+    advisory_id: Mapped[str | None] = mapped_column(String(80))
+    cves: Mapped[list] = mapped_column(JSON, default=list)
+    package: Mapped[str] = mapped_column(String(255), index=True)
+    installed_version: Mapped[str | None] = mapped_column(String(255))
+    fixed_version: Mapped[str | None] = mapped_column(String(255))
+    severity: Mapped[str] = mapped_column(String(10), default="unknown")
+    kev: Mapped[bool] = mapped_column(Boolean, default=False)
+    source: Mapped[str] = mapped_column(String(24))  # osv | windows-update | package-manager
+    title: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(8), default="open")  # open | fixed
+    first_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    last_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    fixed_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class VulnDaily(Base):
+    """Open findings per day, for the trend chart."""
+
+    __tablename__ = "vuln_daily"
+
+    day: Mapped[datetime] = mapped_column(Date, primary_key=True)
+    counts: Mapped[dict] = mapped_column(JSON, default=dict)  # {critical, high, medium, low, unknown, total, hosts}
+
+
+class SoftwarePackage(Base):
+    """An installer or script uploaded to vCentral (MSI, EXE, DEB, RPM, FreeBSD pkg, PS1, SH...) to deploy to VMs."""
+
+    __tablename__ = "software_packages"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(128))
+    version: Mapped[str | None] = mapped_column(String(64))
+    platform: Mapped[str] = mapped_column(String(16))  # windows | linux | bsd
+    kind: Mapped[str] = mapped_column(String(16))  # msi | exe | msu | ps1 | bat | deb | rpm | pkg | sh | zip | other
+    filename: Mapped[str] = mapped_column(String(255))
+    stored_as: Mapped[str] = mapped_column(String(255))  # file name inside the software directory
+    size: Mapped[int] = mapped_column(Integer)
+    sha256: Mapped[str] = mapped_column(String(64))
+    install_args: Mapped[str | None] = mapped_column(String(1000))  # e.g. /qn ALLUSERS=1 ; /S ; --silent
+    install_command: Mapped[str | None] = mapped_column(Text)  # custom script instead of the generated one
+    description: Mapped[str | None] = mapped_column(Text)
+    uploaded_by: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

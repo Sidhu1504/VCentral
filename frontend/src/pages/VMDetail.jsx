@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import {
-  Alert, App, Breadcrumb, Button, Card, Col, Descriptions, Empty, Form, Input, Row, Segmented, Skeleton, Space,
-  Switch, Table, Tag, Timeline, Tooltip, Typography,
-} from 'antd'
+import { Alert, App, Breadcrumb, Button, Card, Col, Descriptions, Empty, Form, Input, Row, Segmented, Skeleton, Space, Switch, Tag, Timeline, Tooltip, Typography } from 'antd'
+import Table from '../components/ResizableTable'
 import { DesktopOutlined, EditOutlined } from '@ant-design/icons'
 import ConnectModal from '../components/ConnectModal'
 import { ToolsCell } from '../components/Tools'
+import VmVulns from '../components/VmVulns'
+import PatchPolicyCard from '../components/PatchPolicyCard'
+import RightsizingCard from '../components/RightsizingCard'
 import { api } from '../api'
 import { useAuth } from '../auth'
 import Chart, { axisStyle, baseOption, useViz } from '../components/Chart'
@@ -290,6 +291,8 @@ export default function VMDetail() {
               <div style={{ height: 16 }} />
               <TopProcesses agent={agent} />
               <div style={{ height: 16 }} />
+              <VmVulns vmId={vm.id} />
+              <div style={{ height: 16 }} />
               <InventoryCard key={agent.id} agent={agent} />
               <div style={{ height: 16 }} />
               <RecentTasks vmId={vm.id} />
@@ -297,9 +300,12 @@ export default function VMDetail() {
           )}
         </Col>
         <Col xs={24} xl={8}>
-          {agent ? <AgentCard agent={agent} onChanged={load} /> : <NoAgentCard vm={vm} onChanged={load} />}
+          {agent ? <AgentCard agent={agent} vmPower={vm.power_state} onChanged={load} /> : <NoAgentCard vm={vm} onChanged={load} />}
           <div style={{ height: 16 }} />
           <OwnerNotesCard vm={vm} onSaved={(v) => { setVm(v); load() }} />
+          {agent && <><div style={{ height: 16 }} /><PatchPolicyCard vmId={vm.id} /></>}
+          <div style={{ height: 16 }} />
+          <RightsizingCard vmId={vm.id} />
           <div style={{ height: 16 }} />
           <Card size="small" title="Network">
             <Descriptions column={1} size="small">

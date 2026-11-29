@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Alert, App, Button, Card, Col, Progress, Row, Space, Statistic, Table, Tabs, Tag, Tooltip, Typography } from 'antd'
+import { Alert, App, Button, Card, Col, Progress, Row, Space, Statistic, Tabs, Tag, Tooltip, Typography } from 'antd'
+import Table from '../components/ResizableTable'
 import { SendOutlined } from '@ant-design/icons'
 import { ToolsCell } from '../components/Tools'
 import { api } from '../api'
@@ -30,7 +31,7 @@ function Queue({ data, reload }) {
           },
           {
             title: 'VMware Tools', dataIndex: 'tools', width: 240,
-            render: (_, r) => <ToolsCell vm={r} onWoken={reload} />,
+            render: (_, r) => <ToolsCell vm={r} onWoken={reload} wake={false} />,
           },
           {
             title: <HelpLabel tip="Result of the last install through VMware Tools. Hover it for the error or who started it.">Last install</HelpLabel>, dataIndex: 'last_push', width: 150,

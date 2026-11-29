@@ -7,13 +7,13 @@ import time
 from collections import defaultdict
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from .config import Settings
 from .db import iso, utcnow
 from .agents import relink_unlinked
-from .models import VM, AgentMetric, AgentMetricHourly, VMHistory, VMMetric, VMMetricHourly
+from .models import VM, AgentMetric, AgentMetricHourly, User, VMHistory, VMMetric, VMMetricHourly
 from .state import get_state, set_state
 from .vcenter import VCenterClient
 
@@ -183,8 +183,12 @@ def _apply_attribute_owner(vm: VM, attribute: str) -> None:
 
 
 def _resolve_owners_from_events(db: Session, client: VCenterClient, now) -> int:
-    pending = list(db.scalars(select(VM).where(
-        VM.is_deleted.is_(False), VM.owner.is_(None), VM.owner_checked.is_(False))))
+    # Owners that came from a creation event are the creator.
+    db.execute(update(VM).where(VM.created_by.is_(None), VM.owner_source == "event")
+               .values(created_by=VM.owner, created_by_checked=True))
+    pending = list(db.scalars(select(VM).where(VM.is_deleted.is_(False), or_(
+        and_(VM.owner.is_(None), VM.owner_checked.is_(False)),
+        and_(VM.created_by.is_(None), VM.created_by_checked.is_(False))))))
     if not pending:
         return 0
     try:
@@ -196,10 +200,13 @@ def _resolve_owners_from_events(db: Session, client: VCenterClient, now) -> int:
     for vm in pending:
         ev = events.get(vm.moid)
         if ev:
-            vm.owner, vm.owner_source, vm.owner_checked = ev["user"], "event", True
-            found += 1
+            vm.created_by, vm.created_by_checked = ev["user"][:255], True  # who created it, kept even if the owner changes
+            if vm.owner is None and not vm.owner_checked:
+                vm.owner, vm.owner_source, vm.owner_checked = ev["user"], "event", True
+                found += 1
         elif now - vm.first_seen_at > OWNER_RETRY_WINDOW:
             vm.owner_checked = True  # event expired from vCenter; needs a manual owner
+            vm.created_by_checked = True
         # otherwise: new VM whose creation event may not be posted yet, retry next sync
     return found
 
@@ -266,6 +273,8 @@ def prune(db: Session, settings: Settings) -> None:
     now = utcnow()
     raw_cutoff = now - timedelta(days=settings.metrics_raw_retention_days)
     hourly_cutoff = now - timedelta(days=settings.metrics_hourly_retention_days)
+    # Self sign-ups nobody approved within 14 days are removed (they never had access).
+    db.execute(delete(User).where(User.pending_approval.is_(True), User.created_at < now - timedelta(days=14)))
     db.execute(delete(VMMetric).where(VMMetric.ts < raw_cutoff))
     db.execute(delete(VMMetricHourly).where(VMMetricHourly.ts < hourly_cutoff))
     db.execute(delete(AgentMetric).where(AgentMetric.ts < raw_cutoff))

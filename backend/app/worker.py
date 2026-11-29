@@ -10,6 +10,8 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 
 from datetime import datetime, timedelta
 
+from . import vulndb
+from .networks import subnets as network_subnets
 from .config import get_settings
 from .db import SessionLocal, init_db, iso, utcnow
 from .owners import suggest_owners
@@ -126,10 +128,12 @@ def tasks_job() -> None:
 def ip_scan_job() -> None:
     """Every minute: sweep the subnets when the interval set on the Settings page has passed."""
     minutes = runtime()["ip_scan_interval_minutes"]
-    nets = get_settings().subnet_list
-    if not minutes or not nets:
+    if not minutes:
         return
     with SessionLocal() as db:
+        nets = network_subnets(db)
+        if not nets:
+            return
         last = get_state(db, "ip_scan").get("finished_at")
         if last and utcnow() - datetime.fromisoformat(last.rstrip("Z")) < timedelta(minutes=minutes) - timedelta(seconds=30):
             return
@@ -152,6 +156,32 @@ def prune_job() -> None:
         log.info("Pruned old metrics and history")
 
 
+def vuln_feeds_job() -> None:
+    """Download advisory data when due (daily, on request, or when a new distribution release appears)."""
+    if not vulndb.enabled():
+        return
+    with SessionLocal() as db:
+        if vulndb.feeds_due(db):
+            log.info("Refreshing vulnerability data")
+            vulndb.refresh_feeds(db)
+
+
+def vuln_match_job() -> None:
+    """Re-match VMs whose package list or the advisory data changed."""
+    if not vulndb.enabled():
+        return
+    with SessionLocal() as db:
+        n = vulndb.match_due(db)
+        if n:
+            log.info("Vulnerability matching: %d VM(s) updated", n)
+
+
+def vuln_daily_job() -> None:
+    with SessionLocal() as db:
+        vulndb.drop_deleted_vms(db)
+        vulndb.snapshot(db)
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("apscheduler").setLevel(logging.WARNING)
@@ -166,6 +196,10 @@ def main() -> None:
     scheduler.add_job(rollup_job, "cron", minute=5, id="rollup")
     scheduler.add_job(ip_scan_job, "cron", second=40, id="ip_scan", max_instances=1, coalesce=True)
     scheduler.add_job(prune_job, "cron", hour=3, minute=30, id="prune")
+    scheduler.add_job(vuln_feeds_job, "interval", minutes=10, id="vuln_feeds",
+                      next_run_time=datetime.now().astimezone() + timedelta(seconds=120))
+    scheduler.add_job(vuln_match_job, "interval", minutes=2, id="vuln_match")
+    scheduler.add_job(vuln_daily_job, "cron", hour=0, minute=10, id="vuln_daily")
     log.info("Worker started; vCenter sync every %ss (changeable on the Settings page)", runtime()["sync_interval_seconds"])
     try:
         scheduler.start()

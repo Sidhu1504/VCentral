@@ -1,7 +1,8 @@
 """Ed25519 signing of tasks sent to agents.
 
-The private key lives in a file (VCENTRAL_TASK_SIGNING_KEY_FILE), not in the database, so someone who can
-only write to the database cannot make agents run commands. Agents learn the public key on their first
+The private key lives in a file (VCENTRAL_TASK_SIGNING_KEY_FILE), not in the database. Each run is signed when a
+logged-in user creates (or approves) the task, and only that stored signature is delivered, so someone who can only
+write to the database cannot make agents run commands (rows they insert are never signed). Agents learn the public key on their first
 report after enrollment and refuse tasks signed by any other key afterwards.
 
 Create a key:  openssl genpkey -algorithm ed25519 -out task-signing.key

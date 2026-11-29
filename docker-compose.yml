@@ -38,6 +38,7 @@ services:
       # The API reads the HTTPS certificate (not the key) to show its fingerprint for agent pinning.
       - ./deploy/certs/vcentral.crt:/certs/vcentral.crt:ro
       - ./deploy/keys/task-signing.key:/keys/task-signing.key:ro   # signs tasks for agents
+      - software:/var/lib/vcentral/software   # software library (uploaded installers)
     depends_on:
       db:
         condition: service_healthy
@@ -65,3 +66,4 @@ services:
 
 volumes:
   db-data:
+  software:

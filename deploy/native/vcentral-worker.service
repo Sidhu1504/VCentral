@@ -25,6 +25,20 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+MemoryDenyWriteExecute=true
+ProtectProc=invisible
+ProtectHostname=true
+ProtectClock=true
+ProtectKernelLogs=true
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

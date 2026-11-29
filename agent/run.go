@@ -29,8 +29,9 @@ func clampSeconds(v, lo, hi int) time.Duration {
 	return time.Duration(v) * time.Second
 }
 
-// enroll registers this machine with the server using a one-time or reusable token.
-func enroll(server, fingerprint, token string) (*Config, error) {
+// enroll registers this machine with the server using a one-time or reusable token. With taskKeyFP set (from
+// install --task-key-fp), the server's task key must match it, and the pin is kept in the returned config.
+func enroll(server, fingerprint, token, taskKeyFP string) (*Config, error) {
 	c, err := newClient(server, fingerprint, "")
 	if err != nil {
 		return nil, err
@@ -44,8 +45,13 @@ func enroll(server, fingerprint, token string) (*Config, error) {
 		}
 		return nil, fmt.Errorf("could not enroll with %s: %w", server, err)
 	}
+	if taskKeyFP != "" && resp.TaskPublicKey != "" {
+		if err := checkTaskKey(taskKeyFP, resp.TaskPublicKey); err != nil {
+			return nil, fmt.Errorf("enrolled with %s, but refusing to trust it: %w", server, err)
+		}
+	}
 	cfg := &Config{Server: c.server, Fingerprint: normalizeFingerprint(fingerprint), AgentID: resp.AgentID,
-		Secret: resp.Secret, BiosUUID: facts.BiosUUID, TaskKey: resp.TaskPublicKey}
+		Secret: resp.Secret, BiosUUID: facts.BiosUUID, TaskKey: resp.TaskPublicKey, TaskKeyFP: taskKeyFP}
 	if resp.ReusableToken {
 		cfg.EnrollToken = token
 	}
@@ -57,7 +63,7 @@ func reenroll(cfgPath string, cfg *Config) (*Config, error) {
 	if cfg.EnrollToken == "" {
 		return nil, errors.New("this machine looks like a clone of another agent; re-run install with a new enrollment token")
 	}
-	fresh, err := enroll(cfg.Server, cfg.Fingerprint, cfg.EnrollToken)
+	fresh, err := enroll(cfg.Server, cfg.Fingerprint, cfg.EnrollToken, cfg.TaskKeyFP)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +96,7 @@ func waitAndEnroll(cfgPath string, cfg *Config, biosUUID string, stop <-chan str
 			return nil, nil
 		case <-time.After(wait):
 		}
-		fresh, err := enroll(cfg.Server, cfg.Fingerprint, cfg.EnrollToken)
+		fresh, err := enroll(cfg.Server, cfg.Fingerprint, cfg.EnrollToken, cfg.TaskKeyFP)
 		if err == nil {
 			fresh.TasksDisabled, fresh.AllowSleep = cfg.TasksDisabled, cfg.AllowSleep
 			if err := saveConfig(cfgPath, fresh); err != nil {
@@ -106,6 +112,18 @@ func waitAndEnroll(cfgPath string, cfg *Config, biosUUID string, stop <-chan str
 			wait *= 2
 		}
 	}
+}
+
+// sooner moves timer (due at deadline) to fire within d, if it would fire later; returns the new deadline.
+func sooner(timer *time.Timer, deadline time.Time, d time.Duration) time.Time {
+	if time.Until(deadline) <= d {
+		return deadline
+	}
+	if !timer.Stop() {
+		<-timer.C
+	}
+	timer.Reset(d)
+	return time.Now().Add(d)
 }
 
 func runLoop(cfgPath string, stop <-chan struct{}) error {
@@ -147,14 +165,31 @@ func runLoop(cfgPath string, stop <-chan struct{}) error {
 	failures := 0
 	wait := time.Duration(2+rand.Intn(10)) * time.Second // spread a fleet-wide restart
 
+	updatesReady := pendingUpdates.ready()
 	for {
-		select {
-		case <-stop:
-			return nil
-		case <-runner.restart:
-			// Exit with an error so systemd / the Windows service recovery starts the new binary.
-			return errRestart
-		case <-time.After(wait):
+		timer := time.NewTimer(wait)
+		deadline := time.Now().Add(wait)
+		for waiting := true; waiting; {
+			select {
+			case <-stop:
+				timer.Stop()
+				return nil
+			case <-runner.restart:
+				timer.Stop()
+				// Exit with an error so systemd / rc.d daemon(8) / the Windows service recovery starts the new binary.
+				return errRestart
+			case <-runner.inventorySoon:
+				// A script task finished (it may have installed or removed software / updates): send a fresh
+				// inventory soon, so vCentral sees the new package list quickly.
+				sendInventory = true
+				deadline = sooner(timer, deadline, time.Duration(5+rand.Intn(30))*time.Second)
+			case <-updatesReady:
+				// A pending-updates check finished after the last inventory went out: send it.
+				sendInventory = true
+				deadline = sooner(timer, deadline, time.Duration(2+rand.Intn(10))*time.Second)
+			case <-timer.C:
+				waiting = false
+			}
 		}
 		rep := &Report{AgentVersion: Version, Platform: Platform, BiosUUID: biosUUID, IPs: primaryIPs(), Metrics: col.Metrics(),
 			TopProcesses: col.TopProcesses(5)}

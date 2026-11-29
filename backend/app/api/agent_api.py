@@ -9,12 +9,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..agents import PLATFORMS, latest_agent_version, link_agent, manifest, new_secret, refresh_managed, sha256_hex
+from ..agents import PLATFORMS, find_vm, latest_agent_version, link_agent, manifest, new_secret, refresh_managed, sha256_hex
 from ..audit import audit
 from ..config import get_settings
 from ..db import get_db, utcnow
 from .. import signing
-from ..models import Agent, AgentMetric, EnrollmentToken, TaskRun
+from ..software import SoftwareError, path_of as software_path
+from ..models import Agent, AgentMetric, EnrollmentToken, SoftwarePackage, Task, TaskRun
 from ..runtime import runtime
 from ..tasks import cancellations, deliver, record_progress, record_result
 from ..security import LoginThrottle, client_ip
@@ -103,6 +104,8 @@ class InventoryIn(Loose):
     services: list[dict] | None = Field(None, max_length=5000)
     listening_ports: list[dict] | None = Field(None, max_length=5000)
     errors: list[LongStr] | None = Field(None, max_length=20)
+    os_release: dict | None = None  # agent 0.7.0+: /etc/os-release (or Windows build)
+    updates: dict | None = None  # agent 0.7.0+: pending updates from apt / dnf / Windows Update
 
 
 class ReportIn(Loose):
@@ -117,7 +120,10 @@ class ReportIn(Loose):
 
 def _apply_facts(agent: Agent, f: FactsIn) -> None:
     agent.hostname = f.hostname or agent.hostname
-    agent.os_family = f.os_family or agent.os_family
+    family = (f.os_family or "").lower()
+    if family in ("freebsd", "openbsd", "netbsd", "dragonfly"):
+        family = "bsd"  # pfSense / OPNsense / FreeBSD: same family name as vCenter-classified VMs
+    agent.os_family = family or agent.os_family
     agent.os_name = f.os_name or agent.os_name
     agent.os_version = f.os_version or agent.os_version
     agent.kernel_version = f.kernel_version or agent.kernel_version
@@ -157,12 +163,16 @@ def enroll(body: EnrollIn, request: Request, db: Session = Depends(get_db)):
     db.add(agent)
     db.flush()
 
-    # A reinstall on the same machine replaces the previous agent record.
-    if agent.bios_uuid:
-        for old in db.scalars(select(Agent).where(Agent.bios_uuid == agent.bios_uuid, Agent.status == "active",
-                                                  Agent.id != agent.id)):
-            old.status, old.revoked_reason, old.revoked_at = "revoked", "replaced by reinstall", now
-            refresh_managed(db, [old.vm_id])
+    # A reinstall replaces the VM's previous agent only with a one-time token made for that VM, and only when the
+    # new agent is on that VM (BIOS UUID / MAC). Reusable tokens (templates) never replace an existing agent:
+    # otherwise anyone holding one could take over another VM's agent by claiming its BIOS UUID.
+    if token.vm_id and token.max_uses == 1:
+        found, _ = find_vm(db, agent)
+        if found is not None and found.id == token.vm_id:
+            for old in db.scalars(select(Agent).where(Agent.vm_id == token.vm_id, Agent.status == "active",
+                                                      Agent.id != agent.id)):
+                old.status, old.revoked_reason, old.revoked_at = "revoked", "replaced by reinstall", now
+                refresh_managed(db, [old.vm_id])
 
     token.uses += 1
     token.last_used_at = now
@@ -295,8 +305,31 @@ def task_result(run_id: int, body: ResultIn, agent: Agent = Depends(current_agen
     if run.status in ("pending", "sent", "running"):
         record_result(run, exit_code=body.exit_code, chunk=body.output, error=body.error, timed_out=body.timed_out,
                       cancelled=body.cancelled)
+        task = db.get(Task, run.task_id)
+        if task is not None and task.purpose in ("patch", "software"):
+            agent.inventory_requested = True  # fresh package list soon, so fixed vulnerabilities close quickly
         db.commit()
     return {"ok": True}
+
+
+@router.get("/files/{software_id}")
+def task_file(software_id: int, run: int, agent: Agent = Depends(current_agent), db: Session = Depends(get_db)):
+    """A software-library file for one of this agent's runs (only while that run is in progress)."""
+    r = _run_for(db, run, agent)
+    task = db.get(Task, r.task_id)
+    if r.status not in ("sent", "running") or task is None or \
+            not any(f.get("software_id") == software_id for f in task.files or []):
+        raise HTTPException(404, "No such file for this task")
+    pkg = db.get(SoftwarePackage, software_id)
+    if pkg is None:
+        raise HTTPException(404, "The file was deleted from the software library")
+    try:
+        path = software_path(pkg.stored_as)
+    except SoftwareError:
+        raise HTTPException(404, "File not found")
+    if not path.is_file():
+        raise HTTPException(404, "The file is missing on the vCentral server")
+    return FileResponse(path, media_type="application/octet-stream", filename=pkg.filename)
 
 
 # -- installers and binaries (public: they contain no secrets) ----------------------------------------

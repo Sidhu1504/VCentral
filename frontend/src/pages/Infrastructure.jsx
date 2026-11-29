@@ -1,9 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import {
-  Alert, App, Badge, Button, Card, Col, Descriptions, Drawer, Empty, Input, Popconfirm, Row, Segmented, Skeleton, Space,
-  Statistic, Table, Tabs, Tag, Tooltip, Typography,
-} from 'antd'
+import { Alert, App, Badge, Button, Card, Col, Descriptions, Drawer, Empty, Input, Popconfirm, Row, Segmented, Skeleton, Space, Statistic, Tabs, Tag, Tooltip, Typography } from 'antd'
+import Table from '../components/ResizableTable'
 import {
   CloudServerOutlined, DatabaseOutlined, PlayCircleOutlined, PoweroffOutlined, QuestionCircleOutlined, ReloadOutlined,
   SyncOutlined,

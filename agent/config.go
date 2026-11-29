@@ -20,6 +20,9 @@ type Config struct {
 	EnrollToken string `json:"enroll_token,omitempty"`
 	// Public key (Ed25519, base64) that tasks must be signed with. Learned from the server once; never changed.
 	TaskKey string `json:"task_key,omitempty"`
+	// Set with "install --task-key-fp": SHA-256 (hex) of the raw task public key. When set, only a key with this
+	// fingerprint is ever accepted (no trust on first use). Configs without it keep trust on first use.
+	TaskKeyFP string `json:"task_key_fp,omitempty"`
 	// Set with "install --disable-tasks": this machine only reports, it never runs tasks.
 	TasksDisabled bool `json:"tasks_disabled,omitempty"`
 	// AllowSleep: do not stop Windows from idle sleep (installed with --allow-sleep).
@@ -56,14 +59,11 @@ func saveConfig(path string, cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	// Lock the folder down (on Windows: owner, ACL, no planted links) before the secret is written into it.
+	if err := restrictPermissions(dir); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	return restrictPermissions(dir)
+	return writeFileDurable(path, data, 0o600)
 }
 
 // normalizeFingerprint accepts "sha256:AA:BB...", "AABB..." etc. and returns lowercase hex.

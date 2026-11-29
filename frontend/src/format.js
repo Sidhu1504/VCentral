@@ -49,7 +49,7 @@ export const TOOLS_STATUS = {
   guestToolsExecutingScripts: { label: 'Starting', color: 'processing' },
 }
 
-export const OS_LABEL ={ windows: 'Windows', linux: 'Linux', other: 'Other' }
+export const OS_LABEL = { windows: 'Windows', linux: 'Linux', bsd: 'FreeBSD / pfSense', other: 'Other' }
 
 export const EVENT_KINDS = {
   discovered: { label: 'Discovered', color: 'default' },
@@ -88,6 +88,9 @@ export const TASK_STATE = {
   failed: { label: 'Failed', color: 'error' },
   cancelled: { label: 'Cancelled', color: 'default' },
   skipped: { label: 'Nothing ran', color: 'default' },
+  awaiting_approval: { label: 'Awaiting approval', color: 'gold' },
+  scheduled: { label: 'Scheduled', color: 'blue' },
+  rejected: { label: 'Rejected', color: 'error' },
 }
 
 export function fmtDuration(start, end) {

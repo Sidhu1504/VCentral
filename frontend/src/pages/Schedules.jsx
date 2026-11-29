@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { App, Button, Card, Form, Input, Modal, Popconfirm, Select, Space, Switch, Table, Tooltip, Typography } from 'antd'
+import { App, Button, Card, Form, Input, Modal, Popconfirm, Select, Space, Switch, Tooltip, Typography } from 'antd'
+import Table from '../components/ResizableTable'
 import { PlusOutlined } from '@ant-design/icons'
 import { api } from '../api'
 import { useAuth } from '../auth'

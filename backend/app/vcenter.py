@@ -88,6 +88,8 @@ def classify_os(guest_family: str | None, guest_id: str | None, full_name: str |
     text = f"{guest_id or ''} {full_name or ''}".lower()
     if "win" in text:
         return "windows"
+    if "freebsd" in text or "pfsense" in text or "opnsense" in text:
+        return "bsd"
     if any(h in text for h in LINUX_HINTS):
         return "linux"
     return "other"

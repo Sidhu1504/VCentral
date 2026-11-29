@@ -9,6 +9,8 @@ vCenter privileges needed by the service account on the VMs:
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import logging
 import ssl
 import threading
@@ -21,9 +23,11 @@ from pyVmomi import vim
 from sqlalchemy import select
 
 from .agents import PLATFORMS, certificate_fingerprint, new_secret, sha256_hex
+from .installhelp import explain
 from .config import get_settings
 from .db import SessionLocal, iso, utcnow
 from .models import VM, Agent, EnrollmentToken, PushJob
+from .signing import public_key_b64
 from .vcenter import VCenterClient
 
 log = logging.getLogger(__name__)
@@ -39,6 +43,12 @@ class PushError(Exception):
     pass
 
 
+def task_key_fingerprint() -> str | None:
+    """SHA-256 (hex) of the raw task signing public key, for the agent's --task-key-fp; None if signing is off."""
+    pk = public_key_b64()
+    return hashlib.sha256(base64.b64decode(pk)).hexdigest() if pk else None
+
+
 def platform_for(vm: VM) -> str:
     gid = (vm.guest_id or "").lower()
     if vm.os_family == "windows":
@@ -49,7 +59,9 @@ def platform_for(vm: VM) -> str:
         if "arm" in gid:
             return "linux-arm64"
         return "linux-amd64" if "64" in gid or not gid else "linux-386"
-    raise PushError("Unknown guest OS: only Windows and Linux VMs can receive the agent")
+    if vm.os_family == "bsd":
+        return "freebsd-amd64"  # pfSense, OPNsense, FreeBSD (64-bit only)
+    raise PushError("Unknown guest OS: only Windows, Linux and FreeBSD (pfSense / OPNsense) VMs can receive the agent")
 
 
 # -- vSphere guest operations ----------------------------------------------------------------------
@@ -140,10 +152,11 @@ class Job:
             job.steps = [*job.steps, {"ts": iso(utcnow()), "message": message, "ok": ok}]
             db.commit()
 
-    def finish(self, status: str, error: str | None = None, output: str | None = None) -> None:
+    def finish(self, status: str, error: str | None = None, output: str | None = None, help: dict | None = None) -> None:
         with SessionLocal() as db:
             job = db.get(PushJob, self.job_id)
             job.status, job.error, job.output, job.finished_at = status, error, output, utcnow()
+            job.help = help
             db.commit()
 
 
@@ -151,7 +164,7 @@ def _one_time_token(vm: VM, requested_by: str) -> str:
     token = new_secret("vct_")
     with SessionLocal() as db:
         db.add(EnrollmentToken(name=f"push to {vm.name} by {requested_by}"[:128], token_hash=sha256_hex(token),
-                               prefix=token[:10], created_by=requested_by, max_uses=1,
+                               prefix=token[:10], created_by=requested_by, max_uses=1, vm_id=vm.id,
                                expires_at=utcnow() + timedelta(hours=1)))
         db.commit()
     return token
@@ -185,7 +198,7 @@ def _install_error(code: int, output: str | None, use_sudo: bool, username: str)
     return f"The installer exited with code {code}" + (f": {text[-300:]}" if text else "")
 
 
-def run_push(job_id: int, username: str, password: str, server_url: str, session_factory=None) -> None:
+def run_push(job_id: int, username: str, password: str, server_url: str, session_factory=None, pin: bool = True) -> None:
     """Executes one push job. Runs in a background thread of the API process."""
     session_factory = session_factory or SESSION_FACTORY
     job = Job(job_id)
@@ -212,8 +225,11 @@ def run_push(job_id: int, username: str, password: str, server_url: str, session
         job.step("Login accepted")
 
         token = _one_time_token(vm, requested_by)
-        fp = certificate_fingerprint()
+        fp = certificate_fingerprint() if pin else None
         args = f"install --server {server_url} --token {token}" + (f" --fingerprint {fp}" if fp else "")
+        task_fp = task_key_fingerprint()
+        if task_fp:
+            args += f" --task-key-fp {task_fp}"
         use_sudo = not windows and username != "root"
         staging = None
         cleanup: list[str] = []
@@ -273,19 +289,20 @@ def run_push(job_id: int, username: str, password: str, server_url: str, session
         job.finish("succeeded", output=output)
     except PushError as exc:
         job.step(str(exc), ok=False)
-        job.finish("failed", error=str(exc), output=output)
+        job.finish("failed", error=str(exc), output=output, help=explain(str(exc), output, server_url))
     except Exception as exc:  # unexpected vSphere / network error
         log.exception("Push job %s failed", job_id)
-        job.step(f"Failed: {type(exc).__name__}: {exc}", ok=False)
-        job.finish("failed", error=f"{type(exc).__name__}: {exc}", output=output)
+        error = f"{type(exc).__name__}: {getattr(exc, 'msg', None) or exc}"
+        job.step(f"Failed: {error}", ok=False)
+        job.finish("failed", error=error, output=output, help=explain(error, output, server_url))
     finally:
         if client is not None:
             client.disconnect()
 
 
-def start_push(job_id: int, username: str, password: str, server_url: str, session_factory=None) -> None:
+def start_push(job_id: int, username: str, password: str, server_url: str, session_factory=None, pin: bool = True) -> None:
     """Start a push in a background thread (at most MAX_PARALLEL at once); credentials stay in memory."""
     def worker():
         with _slots:
-            run_push(job_id, username, password, server_url, session_factory)
+            run_push(job_id, username, password, server_url, session_factory, pin)
     threading.Thread(target=worker, name=f"push-{job_id}", daemon=True).start()

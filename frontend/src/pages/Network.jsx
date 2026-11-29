@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { Alert, App, Button, Card, Col, Empty, Form, Input, Modal, Popconfirm, Row, Skeleton, Space, Statistic, Table, Tag, Tooltip, Typography } from 'antd'
-import { CopyOutlined, PlusOutlined, WarningFilled } from '@ant-design/icons'
+import { Alert, App, Button, Card, Col, Empty, Form, Input, Modal, Popconfirm, Row, Skeleton, Space, Statistic, Tag, Tooltip, Typography } from 'antd'
+import Table from '../components/ResizableTable'
+import { ApartmentOutlined, CopyOutlined, PlusOutlined, WarningFilled } from '@ant-design/icons'
+import NetworksModal from '../components/NetworksModal'
 import { api } from '../api'
 import { useAuth } from '../auth'
 import { useViz } from '../components/Chart'
@@ -130,6 +132,7 @@ export default function Network() {
   const [data, setData] = useState(null)
   const [error, setError] = useState(null)
   const [reserving, setReserving] = useState(null)
+  const [editingNets, setEditingNets] = useState(false)
   const load = useCallback(() => api.get('/api/network/subnets').then(setData, (e) => setError(e.message)), [])
   useEffect(() => { load() }, [load])
 
@@ -153,11 +156,21 @@ export default function Network() {
     <>
       <PageHeader title="IP & subnets"
         description="Find a free IP address for a new VM and spot address conflicts. Hover a square in the map, or a state, to see what holds it."
-        extra={canEdit && (
-          <Tooltip title="Mark an address or range as taken, for things vCentral cannot see or addresses you want to keep free.">
-            <Button icon={<PlusOutlined />} onClick={() => setReserving({})}>Reserve addresses</Button>
-          </Tooltip>
+        extra={(
+          <>
+            {can('admin') && (
+              <Tooltip title="Add, change or remove the networks vCentral tracks, with their gateway, DNS servers and VLAN.">
+                <Button icon={<ApartmentOutlined />} onClick={() => setEditingNets(true)}>Networks</Button>
+              </Tooltip>
+            )}
+            {canEdit && (
+              <Tooltip title="Mark an address or range as taken, for things vCentral cannot see or addresses you want to keep free.">
+                <Button icon={<PlusOutlined />} onClick={() => setReserving({})}>Reserve addresses</Button>
+              </Tooltip>
+            )}
+          </>
         )} />
+      <NetworksModal open={editingNets} onClose={() => setEditingNets(false)} onSaved={load} />
       <Typography.Paragraph type="secondary">
         An address is shown as free only when nothing claims it: no VM (running or powered off), no template, no
         gateway, DNS server, ESXi host or vCenter, no reservation, and nothing answered the network scan.{' '}
@@ -168,10 +181,19 @@ export default function Network() {
           : <Typography.Text type="warning">The network scan is off (Settings), so devices that are not VMs are only known if you reserve them.</Typography.Text>}
       </Typography.Paragraph>
       {data.subnets.length === 0 && (
-        <Card><Empty description="No subnets configured. Set VCENTRAL_SUBNETS (for example 10.10.20.0/24) and restart vCentral." /></Card>
+        <Card><Empty description={can('admin') ? 'No networks yet. Use the Networks button to add one, e.g. 192.168.14.0/24 with gateway 192.168.14.1.' : 'No networks configured yet; an admin can add them.'} /></Card>
       )}
       {data.subnets.map((s) => (
-        <Card key={s.cidr} title={s.cidr} size="small" style={{ marginBottom: 16 }} extra={<Legend />}>
+        <Card key={s.cidr} size="small" style={{ marginBottom: 16 }} extra={<Legend />}
+          title={(
+            <Space wrap size={[8, 0]}>
+              <span>{s.name ? `${s.name} · ` : ''}{s.cidr}</span>
+              {s.gateway && <Tooltip title="Gateway (router) of this network; never offered as free"><Tag color="geekblue">gateway {s.gateway}</Tag></Tooltip>}
+              {s.vlan && <Tag>VLAN {s.vlan}</Tag>}
+              {s.dns?.length > 0 && <Tooltip title="DNS servers of this network"><Tag>DNS {s.dns.join(', ')}</Tag></Tooltip>}
+              {s.notes && <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 'normal' }}>{s.notes}</Typography.Text>}
+            </Space>
+          )}>
           <Row gutter={[16, 8]}>
             <Col xs={12} sm={8} lg={3}><Statistic title={<HelpLabel tip="Addresses in the subnet, without the network and broadcast addresses">Usable</HelpLabel>} value={s.usable} /></Col>
             <Col xs={12} sm={8} lg={3}><Statistic title={<HelpLabel tip="Usable addresses nothing claims. Safe to give to a new VM.">Free</HelpLabel>} value={s.free} valueStyle={{ color: STATUS.good }} /></Col>

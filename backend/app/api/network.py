@@ -16,7 +16,8 @@ from ..config import get_settings
 from ..db import get_db, iso
 from ..models import VM, IPReservation, User
 from ..runtime import runtime
-from ..security import require_operator, require_viewer
+from ..security import require_admin, require_operator, require_viewer
+from ..networks import NetworkError, by_cidr, infra_addresses, network_list, save as save_networks, subnets as subnets_of
 from ..state import get_state
 
 router = APIRouter(prefix="/api/network", tags=["network"])
@@ -48,7 +49,7 @@ def network_facts(db: Session) -> dict:
     """Everything that can claim an address, keyed by IP."""
     vms = list(db.scalars(select(VM).where(VM.is_deleted.is_(False))))
     templates = get_state(db, "templates").get("items", [])
-    infra = get_state(db, "network_infra").get("items", [])
+    infra = get_state(db, "network_infra").get("items", []) + infra_addresses(db)
     scan = get_state(db, "ip_scan")
     reservations = list(db.scalars(select(IPReservation)))
     mac_to_vm = {m.lower(): vm for vm in vms for m in (vm.mac_addresses or [])}
@@ -155,8 +156,13 @@ def classify(facts: dict, nets) -> tuple[list[dict], list[dict]]:
 @router.get("/subnets")
 def subnets(db: Session = Depends(get_db), _: User = Depends(require_viewer)):
     facts = network_facts(db)
-    nets = get_settings().subnet_list
+    nets = subnets_of(db)
     result, outside = classify(facts, nets)
+    meta = by_cidr(db)
+    for s in result:
+        n = meta.get(s["cidr"]) or {}
+        s.update(name=n.get("name") or "", gateway=n.get("gateway") or "", vlan=n.get("vlan") or "",
+                 dns=n.get("dns") or [], notes=n.get("notes") or "")
     scan = facts["scan"]
     return {
         "subnets": result, "outside": outside,
@@ -208,3 +214,37 @@ def delete_reservation(reservation_id: int, request: Request, db: Session = Depe
     audit(db, request, user.username, "ip_unreserve", target=f"{r.start_ip}{'-' + r.end_ip if r.end_ip else ''}", label=r.label)
     db.delete(r)
     db.commit()
+
+
+# -- networks (subnets with gateway / DNS / VLAN) --------------------------------------------------------
+
+class NetworkIn(BaseModel):
+    cidr: str = Field(max_length=49)
+    name: str = Field("", max_length=64)
+    gateway: str = Field("", max_length=45)
+    dns: list[str] = Field(default_factory=list, max_length=4)
+    vlan: str = Field("", max_length=16)
+    notes: str = Field("", max_length=255)
+
+
+class NetworksIn(BaseModel):
+    items: list[NetworkIn] = Field(max_length=64)
+
+
+@router.get("/networks")
+def get_networks(db: Session = Depends(get_db), _: User = Depends(require_viewer)):
+    return {"items": network_list(db)}
+
+
+@router.put("/networks")
+def put_networks(body: NetworksIn, request: Request, db: Session = Depends(get_db), user: User = Depends(require_admin)):
+    before = {n["cidr"] for n in network_list(db)}
+    try:
+        items = save_networks(db, [i.model_dump() for i in body.items])
+    except NetworkError as exc:
+        raise HTTPException(400, str(exc))
+    after = {n["cidr"] for n in items}
+    audit(db, request, user.username, "networks_update", added=sorted(after - before), removed=sorted(before - after),
+          networks=len(items))
+    db.commit()
+    return {"items": items}

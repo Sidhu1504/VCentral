@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .config import get_settings
+from .networks import subnets as network_subnets
 from .db import iso, utcnow
 from .models import VM, Agent, Task, TaskRun, VMHistory, VMMetricHourly
 
@@ -277,7 +278,7 @@ def powered_off(db: Session, days: int) -> dict:
 
 def ip_usage(db: Session, days: int) -> dict:
     from .api.network import classify, network_facts
-    subnets, _ = classify(network_facts(db), get_settings().subnet_list)
+    subnets, _ = classify(network_facts(db), network_subnets(db))
     labels = {"conflict": "Conflict", "used": "VM", "infra": "Infrastructure", "template": "Template",
               "reserved": "Reserved", "stale": "Powered-off VM", "device": "Other device"}
     rows = []
@@ -323,6 +324,55 @@ def tasks(db: Session, days: int) -> dict:
     }
 
 
+def vulnerabilities(db: Session, days: int) -> dict:
+    """Every open vulnerability on every VM (one row per VM, package and vulnerability)."""
+    from .models import VulnFinding
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "unknown": 4}
+    rows = []
+    q = select(VulnFinding, VM.name, VM.owner).join(VM, VM.id == VulnFinding.vm_id).where(VulnFinding.status == "open")
+    counts = defaultdict(int)
+    for f, name, owner in db.execute(q):
+        counts[f.severity] += 1
+        rows.append({"vm_id": f.vm_id, "name": name, "vuln": f.vuln_id, "severity": f.severity, "kev": "yes" if f.kev else "",
+                     "package": f.package, "installed": f.installed_version or "", "fixed": f.fixed_version or "no fix yet",
+                     "cves": ", ".join(f.cves or [])[:300], "source": f.source, "first_seen": iso(f.first_seen),
+                     "owner": owner or ""})
+    rows.sort(key=lambda r: (r["kev"] != "yes", order.get(r["severity"], 9), r["name"].lower(), r["package"]))
+    return {
+        "columns": [col("name", "VM", "vm"), col("vuln", "Vulnerability"), col("severity", "Severity"), col("kev", "Known exploited"),
+                    col("package", "Package / update"), col("installed", "Installed"), col("fixed", "Fixed in"),
+                    col("cves", "CVEs"), col("source", "Source"), col("first_seen", "First seen", "date"), col("owner", "Owner")],
+        "rows": rows,
+        "summary": [{"label": s.capitalize(), "value": counts[s]} for s in ("critical", "high", "medium", "low")]
+                   + [{"label": "Total open", "value": len(rows)}],
+        "note": "From the vCentral agents' package lists matched against OSV / Windows Update advisories. "
+                "VMs without an agent are not covered.",
+    }
+
+
+def rightsizing_report(db: Session, days: int) -> dict:
+    """Over / under-utilised VMs with recommended vCPU and RAM (vCenter figures; agent memory when available)."""
+    from .insights import rightsizing
+    r = rightsizing(db, max(3, min(days, 90)))
+    label = {"over": "over-utilised", "under": "under-utilised", "idle": "idle", "ok": "right-sized"}
+    rows = [{"vm_id": i["vm_id"], "name": i["name"], "status": label[i["status"]], "vcpu": i["vcpu"], "rec_vcpu": i["rec_vcpu"],
+             "ram_gb": i["ram_gb"], "rec_ram_gb": i["rec_ram_gb"], "cpu_p95": i["cpu_p95"], "cpu_peak": i["cpu_peak"],
+             "mem_p95": i["mem_p95"], "why": "; ".join(i["reasons"]), "owner": i["owner"] or ""}
+            for i in r["items"] if i["status"] != "ok"]
+    return {
+        "columns": [col("name", "VM", "vm"), col("status", "Finding"), col("vcpu", "vCPU", "number"), col("rec_vcpu", "Suggested vCPU", "number"),
+                    col("ram_gb", "RAM GB", "number"), col("rec_ram_gb", "Suggested RAM GB", "number"), col("cpu_p95", "CPU p95", "pct"),
+                    col("cpu_peak", "CPU peak", "pct"), col("mem_p95", "Memory p95", "pct"), col("why", "Why"), col("owner", "Owner")],
+        "rows": rows,
+        "summary": [{"label": "Over-utilised", "value": r["summary"]["over"]}, {"label": "Under-utilised", "value": r["summary"]["under"]},
+                    {"label": "Idle", "value": r["summary"]["idle"]}, {"label": "vCPU reclaimable", "value": r["reclaimable"]["vcpu"]},
+                    {"label": "RAM GB reclaimable", "value": r["reclaimable"]["ram_gb"]}],
+        "note": f"Based on vCenter's hourly figures (95th percentile over the period; VMs need {r['min_days']}+ days of data; "
+                f"{r['not_enough_data']} running VMs do not have enough yet). Memory uses the agent's figure when the VM has one. "
+                "Check with the owner before resizing; shrinking needs a VM restart.",
+    }
+
+
 REPORTS = {
     "inventory": {"title": "VM inventory", "fn": inventory, "periodic": False, "icon": "inventory",
                   "description": "Every VM with power, health, OS, IP, owner, size, host, folder and agent."},
@@ -336,6 +386,10 @@ REPORTS = {
                 "description": "VMs created, deleted, converted to templates or brought back, with owner."},
     "usage": {"title": "Resource usage", "fn": usage, "periodic": True, "icon": "usage",
               "description": "Average and peak CPU, memory and disk per VM, flagging idle and overloaded VMs."},
+    "vulnerabilities": {"title": "Vulnerabilities", "fn": vulnerabilities, "periodic": False, "icon": "vulns",
+                        "description": "Every open vulnerability per VM: CVE, severity, known-exploited, package and fixed version."},
+    "rightsizing": {"title": "Right-sizing", "fn": rightsizing_report, "periodic": True, "icon": "usage",
+                    "description": "Over-utilised, under-utilised and idle VMs, with suggested vCPU and RAM (works without an agent)."},
     "tools": {"title": "VMware Tools", "fn": tools, "periodic": False, "icon": "tools",
               "description": "VMs where VMware Tools is not installed, not running or outdated, what that breaks and how to fix it."},
     "powered-off": {"title": "Powered-off VMs", "fn": powered_off, "periodic": True, "icon": "off",

@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { Alert, App, Button, Card, Col, Empty, Input, Row, Segmented, Skeleton, Space, Statistic, Table, Tag, Tooltip, Typography } from 'antd'
+import { Alert, App, Button, Card, Col, Empty, Input, Row, Segmented, Skeleton, Space, Statistic, Tag, Tooltip, Typography } from 'antd'
+import Table from '../components/ResizableTable'
 import {
   AlertOutlined, ApartmentOutlined, ArrowLeftOutlined, BarChartOutlined, CloudServerOutlined, DatabaseOutlined,
-  DownloadOutlined, IdcardOutlined, PlayCircleOutlined, PoweroffOutlined, PrinterOutlined, SwapOutlined, ToolOutlined,
+  DownloadOutlined, IdcardOutlined, PlayCircleOutlined, PoweroffOutlined, PrinterOutlined, SafetyCertificateOutlined, SwapOutlined, ToolOutlined,
 } from '@ant-design/icons'
 import { api } from '../api'
 import { fmtDate } from '../format'
@@ -14,9 +15,10 @@ import './reports.css'
 
 const ICONS = {
   inventory: <DatabaseOutlined />, owners: <IdcardOutlined />, problems: <AlertOutlined />, agents: <CloudServerOutlined />,
-  changes: <SwapOutlined />, usage: <BarChartOutlined />, off: <PoweroffOutlined />, ip: <ApartmentOutlined />, tasks: <PlayCircleOutlined />, tools: <ToolOutlined />,
+  changes: <SwapOutlined />, usage: <BarChartOutlined />, off: <PoweroffOutlined />, ip: <ApartmentOutlined />, tasks: <PlayCircleOutlined />, tools: <ToolOutlined />, vulns: <SafetyCertificateOutlined />,
 }
 const FLAG_COLOR = { idle: 'blue', 'CPU busy': 'red', 'memory high': 'orange', 'disk nearly full': 'volcano' }
+const SEV_COLOR = { critical: 'red', high: 'volcano', medium: 'gold', low: 'blue' }
 const PROBLEM_COLOR = { 'not installed': 'red', 'installed, not running': 'orange', outdated: 'gold' }
 
 function cell(col, value, row) {
@@ -26,7 +28,7 @@ function cell(col, value, row) {
     case 'pct': return `${Math.round(value * 10) / 10}%`
     case 'date': return <Tooltip title={fmtDate(value)}>{fmtDate(value)}</Tooltip>
     case 'tags': return value.length ? value.slice(0, 8).map((t) => <Tag key={t} color={FLAG_COLOR[t]} style={{ marginBottom: 2 }}>{t}</Tag>).concat(value.length > 8 ? [<Tag key="more">+{value.length - 8} more</Tag>] : []) : <Typography.Text type="secondary">—</Typography.Text>
-    default: return PROBLEM_COLOR[value] ? <Tag color={PROBLEM_COLOR[value]}>{value}</Tag> : String(value)
+    default: return (PROBLEM_COLOR[value] || (col.key === 'severity' && SEV_COLOR[value])) ? <Tag color={PROBLEM_COLOR[value] || SEV_COLOR[value]}>{value}</Tag> : String(value)
   }
 }
 

@@ -6,11 +6,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
 
-from ..agents import (PLATFORMS, agent_state, certificate_fingerprint, latest_agent_version, link_agent, manifest,
+from ..health import tools_state
+from ..agents import (PLATFORMS, agent_state, certificate_fingerprint, is_outdated, latest_agent_version, link_agent, manifest,
                       new_secret, refresh_managed, sha256_hex)
 from ..audit import audit
 from ..config import get_settings
 from ..db import get_db, iso, utcnow
+from ..guestops import task_key_fingerprint
 from ..models import VM, Agent, AgentMetric, AgentMetricHourly, EnrollmentToken, User
 from ..security import require_admin, require_operator, require_viewer
 from .series import downsample, raw_points
@@ -27,7 +29,7 @@ def agent_summary(a: Agent, vm_name: str | None = None) -> dict:
         "id": a.id, "agent_id": a.agent_uuid, "state": agent_state(a), "hostname": a.hostname,
         "os_family": a.os_family, "os_name": a.os_name, "arch": a.arch, "agent_version": a.agent_version,
         "platform": a.platform, "can_self_update": bool(a.platform),
-        "outdated": bool(latest and a.agent_version and a.agent_version != latest),
+        "outdated": is_outdated(a.agent_version, latest),
         "vm_id": a.vm_id, "vm_name": vm_name, "link_source": a.link_source, "ips": a.ips,
         "last_seen_at": iso(a.last_seen_at), "last_ip": a.last_ip, "enrolled_at": iso(a.enrolled_at),
         "enrolled_with": a.enrolled_with, "revoked_reason": a.revoked_reason, "revoked_at": iso(a.revoked_at),
@@ -79,8 +81,15 @@ def list_agents(state: str | None = Query(None, pattern="^(online|offline|revoke
     agents = list(db.scalars(q.order_by(Agent.hostname, Agent.id)))
     if state in ("online", "offline"):
         agents = [a for a in agents if agent_state(a) == state]
-    names = _vm_names(db, [a.vm_id for a in agents])
-    return [agent_summary(a, names.get(a.vm_id)) for a in agents]
+    ids = {a.vm_id for a in agents if a.vm_id}
+    vms = {v.id: v for v in db.scalars(select(VM).where(VM.id.in_(ids)))} if ids else {}
+    out = []
+    for a in agents:
+        v = vms.get(a.vm_id)
+        out.append({**agent_summary(a, v.name if v else None),
+                    # For Wake up on offline agents: a powered-on VM whose agent went quiet is usually asleep.
+                    "vm_power": v.power_state if v else None, "vm_tools": tools_state(v) if v else None})
+    return out
 
 
 @router.get("/agents/install-info")
@@ -88,6 +97,7 @@ def install_info(_: User = Depends(require_operator)):
     m = manifest()
     return {
         "fingerprint": certificate_fingerprint(),
+        "task_key_fp": task_key_fingerprint(),
         "version": m.get("version"),
         "platforms": sorted(p for p in PLATFORMS if p in (m.get("files") or {})),
         "files": m.get("files") or {},
@@ -209,7 +219,7 @@ def token_out(t: EnrollmentToken) -> dict:
 
 class TokenIn(BaseModel):
     name: str = Field(min_length=1, max_length=128)
-    expires_in_hours: int | None = Field(24 * 7, ge=1, le=24 * 365)  # None = never
+    expires_in_hours: int = Field(24 * 7, ge=1, le=24 * 365)  # every token expires (at most a year)
     max_uses: int | None = Field(None, ge=1, le=100000)  # None = unlimited
 
 
@@ -223,7 +233,7 @@ def create_token(body: TokenIn, request: Request, db: Session = Depends(get_db),
     token = new_secret("vct_")
     t = EnrollmentToken(name=body.name.strip(), token_hash=sha256_hex(token), prefix=token[:10],
                         created_by=user.username, max_uses=body.max_uses,
-                        expires_at=utcnow() + timedelta(hours=body.expires_in_hours) if body.expires_in_hours else None)
+                        expires_at=utcnow() + timedelta(hours=body.expires_in_hours))
     db.add(t)
     audit(db, request, user.username, "agent_token_create", target=t.name, max_uses=body.max_uses,
           expires_in_hours=body.expires_in_hours)

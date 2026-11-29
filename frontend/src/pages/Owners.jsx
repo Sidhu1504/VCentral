@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Alert, App, Button, Card, Col, Progress, Row, Segmented, Space, Statistic, Table, Tag, Tooltip, Typography } from 'antd'
+import { Alert, App, Button, Card, Col, Progress, Row, Segmented, Space, Statistic, Tag, Tooltip, Typography } from 'antd'
+import Table from '../components/ResizableTable'
 import { SearchOutlined } from '@ant-design/icons'
 import { api } from '../api'
 import { useAuth } from '../auth'

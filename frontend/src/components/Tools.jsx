@@ -100,12 +100,12 @@ export function InstallToolsButton({ vmIds, label = 'Install Tools', size = 'sma
 }
 
 /** VMware Tools state with an explanation, and Wake up when the VM looks asleep. */
-export function ToolsCell({ vm, onWoken }) {
+export function ToolsCell({ vm, onWoken, wake = true }) {
   const { can } = useAuth()
   const s = STATES[vm.tools] || (vm.tools_status === 'guestToolsRunning' ? STATES.running : STATES.not_running)
   const tag = <Tag color={s.tag} style={{ marginInlineEnd: 0 }}>{s.label}</Tag>
   const operator = can('admin', 'operator')
-  const canWake = operator && (vm.tools === 'asleep' || (vm.tools === 'not_running' && vm.os_family === 'windows'))
+  const canWake = wake && operator && (vm.tools === 'asleep' || (vm.tools === 'not_running' && vm.os_family === 'windows'))
   const outdated = vm.tools === 'running' && OUTDATED.includes(vm.tools_version_status)
   const canInstall = operator && (vm.tools === 'not_installed' || vm.tools === 'not_running' || outdated)
   return (

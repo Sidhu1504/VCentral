@@ -91,3 +91,34 @@ def test_vm_endpoints(client):
     assert client.post("/api/system/sync", headers=H).json() == {"ok": True}
     actions = {a["action"] for a in client.get("/api/audit").json()["items"]}
     assert {"login", "change_password", "update_vm", "export_vms", "request_sync"} <= actions
+
+
+def test_account_lockout_idle_timeout_and_logout(client, monkeypatch):
+    from app import security
+    from app.models import User
+    ready_admin(client)
+    # Wrong passwords from many addresses still lock the account (per-IP throttling alone would not).
+    monkeypatch.setattr(security._settings, "account_lock_failures", 3)
+    for i in range(3):
+        r = client.post("/api/auth/login", headers={**H, "X-Real-IP": f"10.9.9.{i}"},
+                        json={"username": "admin", "password": "wrong-password"})
+        assert r.status_code == 401
+    r = client.post("/api/auth/login", headers=H, json={"username": "admin", "password": "NewAdminPass456"})
+    assert r.status_code == 429 and "locked" in r.json()["detail"]
+    with SessionLocal() as db:
+        u = db.query(User).filter_by(username="admin").one()
+        u.locked_until = None
+        db.commit()
+    assert client.post("/api/auth/login", headers=H, json={"username": "admin", "password": "NewAdminPass456"}).status_code == 200
+
+    # Idle timeout: a session unused for longer than session_idle_minutes stops working.
+    assert client.get("/api/auth/me").status_code == 200
+    monkeypatch.setattr(security._settings, "session_idle_minutes", -1)
+    assert client.get("/api/auth/me").status_code == 401
+    monkeypatch.setattr(security._settings, "session_idle_minutes", 30)
+
+    # Logout invalidates the cookie on the server: a copy of it no longer works.
+    cookie = client.cookies.get("vcentral_session")
+    client.post("/api/auth/logout", headers=H)
+    client.cookies.set("vcentral_session", cookie)
+    assert client.get("/api/auth/me").status_code == 401

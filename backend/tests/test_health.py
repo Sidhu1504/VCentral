@@ -223,3 +223,20 @@ def test_install_tools(setup, monkeypatch):
     assert r["task_id"] is None
     assert out["web01"]["outcome"] == "manual" and "setup64.exe" in out["web01"]["message"]
     assert out["db01"]["outcome"] == "manual" and "open-vm-tools" in out["db01"]["message"]
+
+
+def test_vm_queries_off_since_and_creator(setup):
+    client, fake = setup
+    with SessionLocal() as db:
+        app01 = db.query(VM).filter_by(name="app01").one()  # powered off
+        app01.first_seen_at = utcnow() - timedelta(days=40)
+        db.add(VMHistory(vm_id=app01.id, ts=utcnow() - timedelta(days=12), kind="powered_off", message="off"))
+        web = db.query(VM).filter_by(name="web01").one()
+        web.created_by = "VSPHERE.LOCAL\\alice"
+        db.commit()
+    names = lambda **p: [v["name"] for v in client.get("/api/vms", params=p).json()["items"]]  # noqa: E731
+    assert names(off_days=10) == ["app01"] and names(off_days=15) == []
+    assert names(created_by="alice") == ["web01"]
+    item = client.get("/api/vms", params={"off_days": 10}).json()["items"][0]
+    assert item["off_since"] and item["created_by"] is None
+    assert "created_by" in client.get("/api/vms/export.csv", params={"created_by": "alice"}).text.splitlines()[0]

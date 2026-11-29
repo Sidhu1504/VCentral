@@ -56,11 +56,13 @@ def authenticate(db: Session, username: str, password: str) -> User | None:
 
 # -- sessions --------------------------------------------------------------------------------
 
-def set_session_cookie(response: Response, user: User) -> None:
+def set_session_cookie(response: Response, user: User, issued_at=None) -> None:
     now = utcnow()
+    iat = issued_at or now
     token = jwt.encode(
-        {"sub": str(user.id), "ver": user.token_version, "iat": now,
-         "exp": now + timedelta(hours=_settings.session_hours)},
+        # act = last activity, for the idle timeout; iat stays the login time so the session never outlives session_hours
+        {"sub": str(user.id), "ver": user.token_version, "iat": iat, "act": int(now.timestamp()),
+         "exp": iat + timedelta(hours=_settings.session_hours)},
         _settings.secret_key, algorithm="HS256",
     )
     response.set_cookie(COOKIE_NAME, token, httponly=True, secure=_settings.cookie_secure,
@@ -82,7 +84,49 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Session expired")
     if user is None or not user.is_active or payload.get("ver") != user.token_version:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Session expired")
+    act = payload.get("act")
+    if act and utcnow().timestamp() - act > _settings.session_idle_minutes * 60:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Signed out after inactivity")
+    request.state.session = payload  # lets the middleware slide the idle timeout
     return user
+
+
+def refresh_session(request: Request, response: Response) -> None:
+    """Re-issue the session cookie (new activity time) at most every 5 minutes, after an authenticated request."""
+    payload = getattr(request.state, "session", None)
+    if not payload or utcnow().timestamp() - payload.get("act", 0) < 300:
+        return
+    from datetime import datetime, timezone
+    from .db import SessionLocal
+    with SessionLocal() as db:
+        user = db.get(User, int(payload["sub"]))
+        if user is None or payload.get("ver") != user.token_version:
+            return
+        set_session_cookie(response, user, issued_at=datetime.fromtimestamp(payload["iat"], timezone.utc).replace(tzinfo=None))
+
+
+# -- per-account lockout (all addresses, stored in the database) -------------------------------------
+
+def account_locked(user: User) -> int:
+    """Seconds the account stays locked (0 = not locked)."""
+    if user.locked_until and user.locked_until > utcnow():
+        return int((user.locked_until - utcnow()).total_seconds())
+    return 0
+
+
+def account_failed(user: User) -> bool:
+    """Count a wrong password. Returns True when this failure locks the account."""
+    user.failed_logins = (user.failed_logins or 0) + 1
+    limit = _settings.account_lock_failures
+    if user.failed_logins % limit == 0:
+        rounds = user.failed_logins // limit  # 15 min, 30 min, 1 h ... at most 24 h
+        user.locked_until = utcnow() + timedelta(minutes=min(15 * 2 ** (rounds - 1), 24 * 60))
+        return True
+    return False
+
+
+def account_succeeded(user: User) -> None:
+    user.failed_logins, user.locked_until = 0, None
 
 
 def get_active_user(user: User = Depends(get_current_user)) -> User:

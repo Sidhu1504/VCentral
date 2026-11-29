@@ -1,4 +1,5 @@
-// vcentral-agent reports health metrics and inventory of a Linux or Windows machine to vCentral.
+// vcentral-agent reports health metrics and inventory of a Linux, FreeBSD (incl. pfSense / OPNsense) or Windows
+// machine to vCentral.
 //
 // It runs scripts and updates sent by vCentral only when they are signed with the server's task key, addressed to
 // this agent, unexpired and not run before (see tasks.go); install with --disable-tasks to only report.
@@ -10,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,8 +22,12 @@ import (
 const usageText = `vCentral agent %s
 
 Usage:
-  vcentral-agent install --server URL --token TOKEN [--fingerprint SHA256] [--disable-tasks] [--allow-sleep]
+  vcentral-agent install --server URL --token TOKEN [--fingerprint SHA256] [--task-key-fp SHA256]
+                         [--disable-tasks] [--allow-sleep] [--template]
         Enroll this machine and install the agent as a service (run as root / Administrator).
+        --fingerprint: pin vCentral's HTTPS certificate (SHA-256 of the certificate).
+        --task-key-fp: pin vCentral's task signing key (SHA-256 of the raw public key, shown in vCentral);
+                       without it the key is trusted on first contact.
         --disable-tasks: report only; never run scripts or updates sent by vCentral.
         --template: for a VM template (needs a reusable token). The template stays idle; every VM deployed
                     from it enrolls itself on first boot.
@@ -29,12 +35,12 @@ Usage:
         Replace an installed agent with this version and restart it. Keeps its identity and settings
         (no token needed). Run as root / Administrator. Works for every older version.
   vcentral-agent uninstall
-        Stop and remove the service, its configuration and (on Linux) the binary.
+        Stop and remove the service, its configuration and (on Linux / FreeBSD) the binary.
   vcentral-agent status
         Show the configuration and test the connection to the server.
   vcentral-agent run [--config PATH]
         Run in the foreground (this is what the service runs).
-  vcentral-agent enroll --server URL --token TOKEN --config PATH [--fingerprint SHA256]
+  vcentral-agent enroll --server URL --token TOKEN --config PATH [--fingerprint SHA256] [--task-key-fp SHA256]
         Enroll only and write a config file (for testing; no service is installed).
   vcentral-agent inventory | metrics
         Print what the agent would send, as JSON.
@@ -91,20 +97,27 @@ func printJSON(v interface{}) error {
 	return enc.Encode(v)
 }
 
-func enrollFlags(name string, args []string, withConfig bool) (server, token, fp, cfgPath string, err error) {
+type enrollOptions struct {
+	server, token, fp, taskKeyFP, cfgPath string
+}
+
+func enrollFlags(name string, args []string, withConfig bool) (o enrollOptions, err error) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.StringVar(&server, "server", "", "vCentral URL, e.g. https://vcentral.example.local")
-	fs.StringVar(&token, "token", "", "enrollment token from the vCentral Agents page")
-	fs.StringVar(&fp, "fingerprint", "", "SHA-256 fingerprint of the server certificate (for self-signed certificates)")
+	fs.StringVar(&o.server, "server", "", "vCentral URL, e.g. https://vcentral.example.local")
+	fs.StringVar(&o.token, "token", "", "enrollment token from the vCentral Agents page")
+	fs.StringVar(&o.fp, "fingerprint", "", "SHA-256 fingerprint of the server certificate (for self-signed certificates)")
+	fs.StringVar(&o.taskKeyFP, "task-key-fp", "", "SHA-256 fingerprint of the server's task signing key (pins it instead of trusting it on first use)")
 	if withConfig {
-		fs.StringVar(&cfgPath, "config", "", "where to write the config file")
+		fs.StringVar(&o.cfgPath, "config", "", "where to write the config file")
 	}
 	if err = fs.Parse(args); err != nil {
 		return
 	}
-	if server == "" || token == "" || (withConfig && cfgPath == "") {
+	if o.server == "" || o.token == "" || (withConfig && o.cfgPath == "") {
 		err = errors.New("missing required flags; see 'vcentral-agent help'")
+		return
 	}
+	o.taskKeyFP, err = parseTaskKeyFP(o.taskKeyFP)
 	return
 }
 
@@ -131,12 +144,13 @@ func cmdInstall(args []string) error {
 	args, disableTasks := popFlag(args, "--disable-tasks", "-disable-tasks")
 	args, template := popFlag(args, "--template", "-template")
 	args, allowSleep := popFlag(args, "--allow-sleep", "-allow-sleep")
-	server, token, fp, _, err := enrollFlags("install", args, false)
+	o, err := enrollFlags("install", args, false)
 	if err != nil {
 		return err
 	}
+	server, token, fp := o.server, o.token, o.fp
 	if !isAdmin() {
-		return errors.New("install must run as root (Linux) or from an elevated prompt (Windows)")
+		return errors.New("install must run as root (Linux, FreeBSD) or from an elevated prompt (Windows)")
 	}
 	if err := requireServiceManager(); err != nil {
 		return err
@@ -152,10 +166,11 @@ func cmdInstall(args []string) error {
 			return err
 		}
 		bios, _ := biosIdentity()
-		cfg = &Config{Server: c.server, Fingerprint: normalizeFingerprint(fp), EnrollToken: token, BiosUUID: bios, Template: true}
+		cfg = &Config{Server: c.server, Fingerprint: normalizeFingerprint(fp), EnrollToken: token, BiosUUID: bios, Template: true,
+			TaskKeyFP: o.taskKeyFP}
 	} else {
 		// Enroll first: if the token or connection is wrong, nothing on this machine has changed yet.
-		if cfg, err = enroll(server, fp, token); err != nil {
+		if cfg, err = enroll(server, fp, token, o.taskKeyFP); err != nil {
 			return err
 		}
 	}
@@ -192,7 +207,7 @@ func cmdInstall(args []string) error {
 // definition, so agents installed before self-update existed get the restart-on-exit behaviour it relies on.
 func cmdUpgrade() error {
 	if !isAdmin() {
-		return errors.New("upgrade must run as root (Linux) or from an elevated prompt (Windows)")
+		return errors.New("upgrade must run as root (Linux, FreeBSD) or from an elevated prompt (Windows)")
 	}
 	if err := requireServiceManager(); err != nil {
 		return err
@@ -237,7 +252,7 @@ func cmdUpgrade() error {
 
 func cmdUninstall() error {
 	if !isAdmin() {
-		return errors.New("uninstall must run as root (Linux) or from an elevated prompt (Windows)")
+		return errors.New("uninstall must run as root (Linux, FreeBSD) or from an elevated prompt (Windows)")
 	}
 	if err := uninstallService(); err != nil {
 		return err
@@ -261,23 +276,28 @@ func cmdRun(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	// Repair ownership / permissions of the data folder (Windows) before anything is read from or written to it.
+	hardenErr := hardenDataDir(*cfgPath)
 	setupLogging()
+	if hardenErr != nil {
+		log.Printf("WARNING: could not secure the agent's data folder: %v (tasks are refused while it is not secure)", hardenErr)
+	}
 	return runService(*cfgPath)
 }
 
 func cmdEnroll(args []string) error {
-	server, token, fp, cfgPath, err := enrollFlags("enroll", args, true)
+	o, err := enrollFlags("enroll", args, true)
 	if err != nil {
 		return err
 	}
-	cfg, err := enroll(server, fp, token)
+	cfg, err := enroll(o.server, o.fp, o.token, o.taskKeyFP)
 	if err != nil {
 		return err
 	}
-	if err := saveConfig(cfgPath, cfg); err != nil {
+	if err := saveConfig(o.cfgPath, cfg); err != nil {
 		return err
 	}
-	fmt.Printf("Enrolled as %s; config written to %s\n", cfg.AgentID, cfgPath)
+	fmt.Printf("Enrolled as %s; config written to %s\n", cfg.AgentID, o.cfgPath)
 	return nil
 }
 
@@ -296,7 +316,12 @@ func cmdStatus(args []string) error {
 		pinned = "yes"
 	}
 	current, _ := biosIdentity()
-	fmt.Printf("Agent version: %s\nServer:        %s\nAgent ID:      %s\nCert pinned:   %s\n", Version, cfg.Server, cfg.AgentID, pinned)
+	keyPinned := "no (learned on first contact)"
+	if cfg.TaskKeyFP != "" {
+		keyPinned = "yes (" + cfg.TaskKeyFP + ")"
+	}
+	fmt.Printf("Agent version: %s\nServer:        %s\nAgent ID:      %s\nCert pinned:   %s\nTask key pin:  %s\n",
+		Version, cfg.Server, cfg.AgentID, pinned, keyPinned)
 	if !cfg.enrolled() {
 		if cfg.Template && current != "" && current == cfg.BiosUUID {
 			fmt.Println("Mode:          template (idle here; VMs deployed from this template enroll themselves)")
@@ -339,17 +364,8 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	tmp := dst + ".new"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
-	if err != nil {
+	return replaceDurable(dst, 0o755, func(w io.Writer) error {
+		_, err := io.Copy(w, in)
 		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-	if err := out.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp, dst)
+	})
 }

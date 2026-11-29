@@ -6,7 +6,9 @@ from sqlalchemy.orm import Session
 from ..audit import audit
 from ..db import get_db, iso, utcnow
 from ..models import User
-from ..security import (LoginThrottle, authenticate, check_password_policy, clear_session_cookie, client_ip,
+from ..config import get_settings
+from ..notify import email_configured, send_email
+from ..security import (LoginThrottle, account_failed, account_locked, account_succeeded, authenticate, check_password_policy, clear_session_cookie, client_ip,
                         get_current_user, hash_password, login_throttle, set_session_cookie,
                         verify_password)
 from ..signup import get_signup_policy, notify_admins
@@ -41,6 +43,11 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
     if wait:
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
                             f"Too many failed attempts. Try again in {wait // 60 + 1} minute(s).")
+    account = db.scalar(select(User).where(User.username == username))
+    if account is not None and account_locked(account):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
+                            f"This account is locked after too many wrong passwords. Try again in "
+                            f"{account_locked(account) // 60 + 1} minute(s), or ask an admin.")
     user = authenticate(db, username, body.password)
     if user is None:
         pending = db.scalar(select(User).where(User.username == username, User.pending_approval.is_(True)))
@@ -49,9 +56,14 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
                                 "Your account is waiting for an admin to approve it. Try again once you hear back.")
         login_throttle.failed(username, ip)
         audit(db, request, username, "login", success=False)
+        if account is not None and account_failed(account):
+            audit(db, request, username, "account_locked", success=False, failures=account.failed_logins,
+                  until=account.locked_until.isoformat() + "Z")
+            _alert_lock(db, account, ip)
         db.commit()
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid username or password")
     login_throttle.succeeded(username, ip)
+    account_succeeded(user)
     user.last_login_at = utcnow()
     audit(db, request, user.username, "login")
     db.commit()
@@ -59,10 +71,20 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
     return user_out(user)
 
 
+def _alert_lock(db: Session, user: User, ip: str) -> None:
+    s = get_settings()
+    if email_configured() and s.admin_email_list:
+        send_email(db, s.admin_email_list, f"vCentral: account '{user.username}' locked",
+                   f"The vCentral account '{user.username}' was locked after {user.failed_logins} wrong passwords "
+                   f"(last attempt from {ip}). It unlocks automatically at {user.locked_until.isoformat()}Z (UTC). "
+                   "If this was not the user, someone may be guessing passwords.", kind="security")
+
+
 @router.post("/logout")
 def logout(request: Request, response: Response, db: Session = Depends(get_db)):
     try:
         user = get_current_user(request, db)
+        user.token_version += 1  # the old cookie stops working everywhere, even if someone copied it
         audit(db, request, user.username, "logout")
         db.commit()
     except HTTPException:
@@ -79,8 +101,12 @@ def me(user: User = Depends(get_current_user)):
 @router.post("/change-password")
 def change_password(body: ChangePasswordIn, request: Request, response: Response,
                     user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if account_locked(user):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "Too many wrong passwords; try again later")
     if not verify_password(body.current_password, user.password_hash):
         audit(db, request, user.username, "change_password", success=False)
+        if account_failed(user):
+            _alert_lock(db, user, client_ip(request))
         db.commit()
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Current password is incorrect")
     if body.new_password == body.current_password:

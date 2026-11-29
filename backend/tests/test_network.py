@@ -139,3 +139,31 @@ def test_gateways_from_guest_routes():
     assert _guest_gateways(raw) == ["192.168.14.1"]  # only the default route; link-local skipped
     assert _guest_dns(raw) == ["192.168.14.10"]  # the local resolver stub is not a network device
     assert _guest_gateways({}) == [] and _guest_dns({"guest.ipStack": None}) == []
+
+
+def test_two_networks_with_gateways(client):
+    body = {"items": [
+        {"cidr": "192.168.14.0/24", "name": "Main", "gateway": "192.168.14.1", "vlan": "14"},
+        {"cidr": "192.168.15.0/24", "name": "Second", "gateway": "192.168.15.1", "dns": ["192.168.15.2"]},
+    ]}
+    r = client.put("/api/network/networks", headers=H, json=body)
+    assert r.status_code == 200, r.text
+    nets = {s["cidr"]: s for s in client.get("/api/network/subnets").json()["subnets"]}
+    assert set(nets) == {"192.168.14.0/24", "192.168.15.0/24"}
+    second = nets["192.168.15.0/24"]
+    assert second["name"] == "Second" and second["gateway"] == "192.168.15.1"
+    gw = {e["ip"]: e for e in second["ips"]}
+    assert gw["192.168.15.1"]["state"] == "infra" and "Gateway of Second" in gw["192.168.15.1"]["infra"]
+    assert gw["192.168.15.2"]["state"] == "infra"
+    assert "192.168.15.1" not in second["next_free"]
+    assert client.get("/api/system/status").json()["subnets"] == ["192.168.14.0/24", "192.168.15.0/24"]
+
+    bad = [
+        ({"cidr": "192.168.15.0/24", "gateway": "192.168.14.1"}, "not a usable address"),
+        ({"cidr": "192.168.14.128/25"}, "overlaps"),
+        ({"cidr": "10.0.0.0/8"}, "too large"),
+        ({"cidr": "nonsense"}, "not a network"),
+    ]
+    for item, msg in bad:
+        r = client.put("/api/network/networks", headers=H, json={"items": [body["items"][0], item]})
+        assert r.status_code == 400 and msg in r.json()["detail"], (item, r.text)

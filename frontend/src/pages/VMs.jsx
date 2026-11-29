@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { Alert, Button, Card, Checkbox, Input, Select, Space, Table, Tag, Tooltip, Typography } from 'antd'
+import { Alert, Button, Card, Checkbox, Input, Select, Space, Tag, Tooltip, Typography } from 'antd'
+import Table from '../components/ResizableTable'
 import { DownloadOutlined, WindowsOutlined, QuestionOutlined } from '@ant-design/icons'
 import { api } from '../api'
 import { useAuth } from '../auth'
@@ -8,7 +9,7 @@ import SetOwnerModal from '../components/SetOwnerModal'
 import UsageBar from '../components/UsageBar'
 import { CriticalStar, HealthTag } from '../components/Health'
 import PageHeader, { HelpLabel } from '../components/PageHeader'
-import { AGENT_STATE, fmtMem, OS_LABEL, POWER } from '../format'
+import { AGENT_STATE, fmtAgo, fmtDate, fmtMem, OS_LABEL, POWER } from '../format'
 
 const LinuxIcon = () => <span aria-hidden style={{ fontWeight: 700, fontSize: 11 }}>🐧</span>
 
@@ -31,7 +32,7 @@ export function OwnerCell({ owner, source }) {
   return <Tooltip title={how[source]}><span>{owner}</span></Tooltip>
 }
 
-const FILTER_KEYS = ['search', 'power', 'os_family', 'owner_unknown', 'agent', 'health', 'critical', 'status', 'sort', 'order', 'page', 'page_size']
+const FILTER_KEYS = ['search', 'power', 'os_family', 'owner_unknown', 'agent', 'health', 'critical', 'status', 'off_days', 'created_by', 'created_days', 'sort', 'order', 'page', 'page_size']
 
 const AGENT_TIP = {
   online: 'The vCentral agent on this VM reported recently.',
@@ -119,6 +120,11 @@ export default function VMs() {
       },
     },
     { title: <HelpLabel tip="Who the VM belongs to: from the vCenter creation event, the vCenter Owner attribute, or set in vCentral. Hover a name to see where it came from.">Owner</HelpLabel>, dataIndex: 'owner', sorter: true, sortOrder: sortOrder('owner'), width: 190, ellipsis: true, render: (v, r) => <OwnerCell owner={v} source={r.owner_source} /> },
+    { title: <HelpLabel tip="The vCenter user who created, cloned or deployed this VM (from vCenter's events; empty when vCenter no longer keeps that event).">Created by</HelpLabel>, dataIndex: 'created_by', sorter: true, sortOrder: sortOrder('created_by'), width: 170, ellipsis: true, render: (v) => v || <Typography.Text type="secondary">—</Typography.Text> },
+    ...(q.off_days || q.power === 'poweredOff' ? [{
+      title: <HelpLabel tip="When the VM was powered off (or when vCentral first saw it, if it was already off).">Off since</HelpLabel>, dataIndex: 'off_since', width: 140,
+      render: (v) => (v ? <Tooltip title={fmtDate(v)}>{fmtAgo(v)}</Tooltip> : '—'),
+    }] : []),
     { title: <HelpLabel tip="vCenter's measurement, the same source for every VM">CPU</HelpLabel>, dataIndex: 'cpu_pct', sorter: true, sortOrder: sortOrder('cpu_pct'), width: 150, render: (v) => <UsageBar value={v} width={70} /> },
     { title: <HelpLabel tip="vCenter active memory: memory the guest touched recently. In-guest used memory is on the VM page (agent).">Active memory</HelpLabel>, dataIndex: 'mem_pct', sorter: true, sortOrder: sortOrder('mem_pct'), width: 150, render: (v) => <UsageBar value={v} width={70} /> },
     { title: <HelpLabel tip="Fullest drive or mount point, as reported by VMware Tools">Fullest disk</HelpLabel>, dataIndex: 'disk_used_pct_max', sorter: true, sortOrder: sortOrder('disk_used_pct_max'), width: 150, render: (v) => <UsageBar value={v} width={70} /> },
@@ -162,6 +168,24 @@ export default function VMs() {
             onChange={(v) => update({ agent: v })}
             options={[{ value: 'online', label: 'Online' }, { value: 'offline', label: 'Offline' }, { value: 'none', label: 'No agent' }]}
           />
+          <Tooltip title="Powered-off (or suspended) VMs that have been off for at least this long. They still use storage and hold their IP.">
+            <Select
+              allowClear placeholder="Off for…" style={{ width: 150 }} value={q.off_days}
+              onChange={(v) => update({ off_days: v })}
+              options={[7, 10, 15, 30, 60, 90, 180].map((d) => ({ value: String(d), label: `Off ${d}+ days` }))}
+            />
+          </Tooltip>
+          <Tooltip title="VMs created in vCenter within this period (by creation date, or when vCentral first saw them).">
+            <Select
+              allowClear placeholder="Created within…" style={{ width: 165 }} value={q.created_days}
+              onChange={(v) => update({ created_days: v })}
+              options={[1, 7, 15, 30, 90].map((d) => ({ value: String(d), label: `Created in last ${d} day${d > 1 ? 's' : ''}` }))}
+            />
+          </Tooltip>
+          <Tooltip title="Who created the VM, from vCenter's creation (or clone / deploy) event. Part of a user name is enough.">
+            <Input.Search allowClear placeholder="Created by…" style={{ width: 170 }} defaultValue={q.created_by}
+              onSearch={(v) => update({ created_by: v || undefined })} />
+          </Tooltip>
           <Tooltip title="Deleted VMs are VMs removed from vCenter; vCentral keeps their history for reference.">
             <Select
               style={{ width: 150 }} value={q.status} onChange={(v) => update({ status: v === 'active' ? undefined : v })}

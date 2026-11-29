@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Alert, App, Button, Form, Input, Modal, Steps, Tabs, Typography } from 'antd'
+import { Alert, App, Button, Checkbox, Collapse, Form, Input, Modal, Space, Steps, Tabs, Tooltip, Typography } from 'antd'
 import { CheckCircleFilled, CloseCircleFilled, LoadingOutlined } from '@ant-design/icons'
 import { api } from '../api'
 import { buildCommands } from './InstallCommands'
@@ -34,11 +34,13 @@ export default function InstallAgentModal({ vm, onClose, onDone }) {
     }, 1500)
   }
 
-  const push = async () => {
-    const values = await form.validateFields()
+  const [lastLogin, setLastLogin] = useState(null)
+  const push = async (override) => {
+    const values = override || await form.validateFields()
     setBusy(true)
     try {
-      const j = await api.post(`/api/vms/${vm.id}/push`, values)
+      const j = await api.post(`/api/vms/${vm.id}/push`, { ...values, pin: values.pin !== false })
+      setLastLogin({ username: values.username })
       form.resetFields() // drop the password from the page as soon as it has been sent
       setJob(j)
       poll(j.id)
@@ -65,15 +67,44 @@ export default function InstallAgentModal({ vm, onClose, onDone }) {
     <>
       <Steps direction="vertical" size="small" current={job.steps.length}
         items={[
-          ...job.steps.map((s) => ({ title: s.message, status: s.ok ? 'finish' : 'error', icon: s.ok ? <CheckCircleFilled /> : <CloseCircleFilled /> })),
+          ...job.steps.map((s) => ({ title: !s.ok && job.help ? 'Installation failed: see why below' : s.message, status: s.ok ? 'finish' : 'error', icon: s.ok ? <CheckCircleFilled /> : <CloseCircleFilled /> })),
           ...(running ? [{ title: 'Working…', status: 'process', icon: <LoadingOutlined /> }] : []),
         ]} />
       {job.status === 'succeeded' && <Alert type="success" showIcon message="The agent is installed. Data appears on this VM's page within a minute." />}
       {job.status === 'failed' && (
         <>
-          <Alert type="error" showIcon message={job.error} style={{ marginBottom: 8 }} />
-          {job.output && <Typography.Paragraph><pre style={{ maxHeight: 160, overflow: 'auto', fontSize: 12 }}>{job.output}</pre></Typography.Paragraph>}
-          <Button onClick={() => setJob(null)}>Try again</Button>
+          {job.help ? (
+            <Alert type="error" showIcon style={{ marginBottom: 8 }} message={<b>{job.help.title}</b>}
+              description={(
+                <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                  <div><Typography.Text strong>Why: </Typography.Text>{job.help.why}</div>
+                  <div>
+                    <Typography.Text strong>How to fix:</Typography.Text>
+                    <ol style={{ margin: '4px 0 0', paddingInlineStart: 20 }}>
+                      {job.help.fix.map((f, i) => <li key={i}>{f}</li>)}
+                    </ol>
+                  </div>
+                </Space>
+              )} />
+          ) : (
+            <Alert type="error" showIcon message="Installation failed" description={job.error} style={{ marginBottom: 8 }} />
+          )}
+          {(job.help || job.output) && (
+            <Collapse size="small" style={{ marginBottom: 12 }} items={[{
+              key: 'raw', label: 'Technical details (exact error and installer output)',
+              children: <pre style={{ maxHeight: 180, overflow: 'auto', fontSize: 12, margin: 0, whiteSpace: 'pre-wrap' }}>{[job.error, job.output].filter(Boolean).join('\n\n')}</pre>,
+            }]} />
+          )}
+          <Space wrap>
+            <Button type="primary" onClick={() => setJob(null)}>Try again</Button>
+            {job.help?.retry_unpinned && job.pinned !== false && (
+              <Tooltip title="Opens the login form with certificate pinning switched off. The agent will then trust whatever certificates this VM trusts, including those of HTTPS-inspection software.">
+                <Button onClick={() => { setJob(null); setTimeout(() => form.setFieldsValue({ username: lastLogin?.username, pin: false }), 0) }}>
+                  Try again without certificate pinning
+                </Button>
+              </Tooltip>
+            )}
+          </Space>
         </>
       )}
     </>
@@ -96,13 +127,17 @@ export default function InstallAgentModal({ vm, onClose, onDone }) {
           <Form.Item name="password" label="Password" rules={[{ required: true }]}>
             <Input.Password autoComplete="new-password" />
           </Form.Item>
+          <Form.Item name="pin" valuePropName="checked" initialValue
+            extra="Recommended. Switch off only when security software on the VM inspects HTTPS (the install then fails with a certificate error).">
+            <Checkbox>Pin vCentral's certificate</Checkbox>
+          </Form.Item>
           <Button type="primary" htmlType="submit" loading={busy}>Install agent</Button>
         </Form>
       )}
     </>
   )
 
-  const commands = cmd && buildCommands(cmd.token, cmd.fingerprint, cmd.server)
+  const commands = cmd && buildCommands(cmd.token, cmd.fingerprint, cmd.server, false, cmd.task_key_fp)
   const commandTab = cmd ? (
     <>
       <Typography.Paragraph type="secondary">

@@ -13,7 +13,9 @@ PW = "Viewer-Pass-2026"
 
 
 @pytest.fixture
-def clients():
+def clients(monkeypatch):
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "signup_enabled", True)  # off by default since 0.9; these tests turn it on
     bootstrap_admin()
     signup_throttle._failures.clear()
     with TestClient(app) as admin, TestClient(app) as guest:

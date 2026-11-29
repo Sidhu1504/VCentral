@@ -134,6 +134,162 @@ The login page has **Create an account**. Accounts created there always get the 
 
 Viewers can see every VM's IPs and owners and agent inventories (software, services, open ports); they see task names and status but not scripts or output. Keep approval on unless everyone who can reach vCentral should see that. Sign-ups are limited to 5 per IP address per hour and are recorded in the audit log.
 
+## Finding VMs (queries)
+
+The **Virtual machines** filters answer the usual questions; every filter is in the address bar, so a view can be
+bookmarked or shared, and **Export CSV** exports exactly that view:
+
+- **Off for 7 / 10 / 15 / 30 / 60 / 90 / 180+ days** (with an *Off since* column), e.g. `/vms?off_days=30`.
+- **Created within** the last 1 / 7 / 15 / 30 / 90 days, and **Created by** (the vCenter user in the VM's creation,
+  clone or deploy event; kept even if the owner changes later).
+- Plus power, OS family, agent state, health, critical, owner unknown, deleted VMs and free-text search.
+
+## Deep dive
+
+**Deep dive → Fleet**: VMs, running / off, templates, vCPU, RAM and storage; OS families; every distribution and
+version (from the agent, or vCenter's guest OS); agents reporting, **installed but not reporting** (stopped service,
+VM asleep, network blocked), running VMs without an agent, outdated agents and versions; VMware Tools states; VMs per
+ESXi host; VMs off for 10 / 15 / 30 / 90+ days. Every number links to the matching list.
+
+**Deep dive → Right-sizing** (no agent needed): from vCenter's hourly CPU and memory figures over 7–90 days (95th
+percentile), each running VM is *over-utilised* (give it more), *under-utilised* (can be smaller), *idle* (possibly
+unused) or right-sized, with a suggested vCPU and RAM (aiming at about 60 % CPU / 70 % memory) and the total that
+could be reclaimed. With an agent, its memory figure replaces vCenter's "active memory", which understates real use.
+Each VM page has a Right-sizing card; Reports → Right-sizing exports it.
+
+## Updating one package
+
+Besides "all security updates", a patch run can update **only named packages** (or KBs on Windows):
+**Update** on a vulnerability row of a VM (that package on that VM), or **Update on N VMs** on Vulnerabilities →
+Packages (that package on every VM that has the vulnerable version). On Debian / Ubuntu, naming a source package
+(e.g. `openssl`) updates every installed package built from it (`libssl3`, `openssl`). Approval, exclusions and
+appliance rules apply as for any patch run.
+
+## Security
+
+- **Sign-in:** bcrypt passwords and a password policy; per-address throttling plus a per-account lockout after 10
+  wrong passwords (15 min, doubling, admins emailed); sessions end after 30 minutes idle and at most 8 hours; signing
+  out invalidates the session on the server; role / password changes end all sessions. Self sign-up is off by
+  default. nginx rate-limits sign-in and agent enrollment.
+- **Browser:** strict Content-Security-Policy (only vCentral's own scripts), HSTS, no framing, CSRF header on every
+  change, SameSite=Strict cookies; API docs are off unless `VCENTRAL_API_DOCS=true`.
+- **Agents and tasks:** every task is signed (Ed25519) **when a user creates or approves it**; only that stored
+  signature is ever sent, so rows written directly into the database are refused. Agents check the signature, that the
+  task is for them, expiry and replay; they pin vCentral's certificate and (from 0.8.1) the task key given at install.
+  Files sent with a task are checked against the SHA-256 inside the signed task.
+- **Enrollment:** tokens always expire (at most a year). Only a one-time token made for a VM (install command / VMware
+  Tools push) may replace that VM's agent; an agent enrolled with a reusable (template) token never takes over a VM
+  that already has an agent; an admin links it by hand.
+- **Scripts:** `{{variables}}` are inserted as quoted literals; library scripts that place a variable where it could
+  run as code (inside double quotes, a heredoc, `eval`, `sh -c`, `Invoke-Expression`...) are refused when saved.
+- **Remote access:** sessions only go to the VM's own addresses inside the managed networks, never to loopback,
+  vCentral, vCenter, ESXi, gateways or DNS servers; non-standard ports need an admin.
+- **Approvals:** patching and installs need a second admin by default; approvers see the exact script; every admin is
+  emailed when the approval rules change.
+- **Server:** both services run as an unprivileged user with systemd sandboxing (read-only system, no capabilities,
+  system-call filter, private /tmp); the initial admin password is written to a root/service-only file, not the log.
+- **Audit log:** sign-ins (and failures, lockouts), every task, approval, patch, deploy, upload, setting and user
+  change.
+
+## Patching (fixing vulnerabilities)
+
+**Install updates** (Vulnerabilities → VMs: tick VMs; or a VM's Vulnerabilities card) installs updates through the
+agents. Choose **security updates** or **all updates**, the **reboot** behaviour (never / if needed / always; a reboot
+is scheduled 2 minutes later so the result reaches vCentral first), **exclusions** (package patterns or KB numbers)
+and an optional **start time** (maintenance window). The preview shows per VM which updater runs (apt, dnf/yum,
+zypper, FreeBSD pkg, Windows Update), how many updates are pending and why a VM is skipped. After a run the agent sends
+a fresh package list, so fixed vulnerabilities close within minutes.
+
+- **Vendor appliances are monitor-only:** pfSense, OPNsense and QRadar are detected and skipped (patch them with the
+  vendor's tools). An admin can override per VM (VM page → Patching → policy *Allow*).
+- **Products are protected:** on Wazuh and Splunk hosts the product packages are excluded automatically; OS patches
+  still apply. Each VM can have its own *never update* list.
+- **Approval:** patch runs and software installs wait on the **Approvals** page until an admin approves (a second
+  admin by default; both settable on the Settings page). Admins are emailed when email is configured.
+- Re-running a patch or install asks for approval again. Every request, approval and rejection is in the audit log.
+
+## Software library (MSI, EXE, DEB, RPM, pkg, scripts)
+
+Admins upload installers on the **Software** page (up to 4 GB; `VCENTRAL_SOFTWARE_MAX_MB`): MSI, MSU, EXE, PS1,
+BAT/CMD, DEB, RPM, SH, RUN/BIN, FreeBSD pkg, or ZIP/TAR with a custom install command. vCentral generates a silent
+install script per type (e.g. `msiexec /i … /qn /norestart`, `apt-get install ./file.deb`, `dnf install ./file.rpm`,
+`pkg add`); for EXE set the vendor's silent switches (`/S`, `/quiet`, `/VERYSILENT`…). **Deploy** sends it to chosen
+VMs: the agent (0.8.0+) downloads the file over its authenticated, certificate-pinned connection, checks the SHA-256
+that is part of the signed task, runs the installer and deletes the file. Files live in `/var/lib/vcentral/software`.
+
+## Networks
+
+The networks vCentral manages are edited on **IP & subnets → Networks** (admins): CIDR, name, gateway, DNS servers,
+VLAN. Gateways and DNS servers are never offered as free. Adding a network (a new VLAN, or a new ESXi host on its own
+subnet) needs no restart. `VCENTRAL_SUBNETS` only seeds the list the first time.
+
+**More ESXi hosts later:** nothing to configure. vCentral reads every host and VM from vCenter, so a host added to
+vCenter appears on Infrastructure → ESXi hosts and its VMs in the VM list with the next sync; add its subnet under
+Networks if it is new.
+
+## Supported systems
+
+| System | Agent | Vulnerabilities | Patching |
+|---|---|---|---|
+| Windows Server 2008 R2 – 2025, Windows 10/11 | yes | Windows Update (CVE, severity) | Windows Update |
+| Ubuntu, Debian | yes | OSV advisories | apt |
+| RHEL, Rocky, AlmaLinux, Oracle, CentOS, Amazon Linux | yes | OSV (RHEL/Rocky/Alma) or dnf/yum security advisories | dnf / yum |
+| SUSE / openSUSE | yes | pending security patches only (no CVE matching yet) | zypper |
+| FreeBSD 13+, pfSense 2.7+, OPNsense | yes (freebsd-amd64/arm64) | pkg audit (VuXML) | pkg (FreeBSD only; pfSense/OPNsense monitor-only) |
+| Wazuh, Splunk, QRadar, other Linux-based appliances | yes (on their Linux) | as their Linux | OS patches; product packages excluded; QRadar monitor-only |
+
+Install on FreeBSD/pfSense with the *FreeBSD / pfSense* command (as root in `sh`; on pfSense type `sh` first). Other
+platforms (e.g. network devices without a general-purpose OS) are seen through vCenter only.
+
+## Vulnerabilities (CVEs, without scanning)
+
+The **Vulnerabilities** page shows known vulnerabilities on every VM with an agent: severity, whether attackers are
+known to exploit it (CISA KEV), the affected package and the version that fixes it. Nothing scans the VMs:
+
+- **Linux:** agents (0.7.0+) send their package list (with source packages) and OS release with each inventory.
+  Once a day the worker downloads OSV.dev advisory data, only for the releases your VMs run (Ubuntu, Debian,
+  AlmaLinux, Rocky Linux, RHEL), and matches package versions with the distribution's own version rules. Only the
+  **running** kernel is checked; old kernels left installed are ignored. Releases without OSV data (CentOS 7, Oracle
+  Linux...) use the security advisories their package manager (dnf/yum) reports.
+- **Windows:** agents ask Windows Update which updates are missing (at most every 6 hours); each security update
+  comes with its CVEs and Microsoft severity. The VM needs to reach Windows Update or your WSUS.
+- **Pending updates:** every agent also reports pending updates (apt / dnf / Windows Update), shown per VM.
+- Findings that disappear after patching are kept as *fixed* (for "fixed in the last 30 days" and the trend).
+
+Tabs: Overview, Vulnerabilities (filter by severity, exploited, fix available), VMs, Packages, Data sources. Each VM
+page has a Vulnerabilities card (Open / Fixable / Fixed). Reports → Vulnerabilities exports everything as CSV.
+
+**CVE details:** click any CVE (in the list, on a VM, or inside an advisory / KB) to see what it is, a plain-words
+summary of how it can be attacked, the CVSS score and vector explained, the weakness (CWE), the chance it is exploited
+in the next 30 days (FIRST EPSS), whether exploit code is public, every VM here that has (or had) it, the
+distribution advisories and the references (patches first). Search for any CVE number to look it up even if no VM has
+it. Details come from NVD (OSV.dev when NVD is unreachable) and are cached for a week; only the CVE number is sent.
+This needs HTTPS access to `services.nvd.nist.gov`, `api.osv.dev` and `api.first.org` from the API service.
+
+**Requirements:** the vCentral server needs HTTPS access to `osv-vulnerabilities.storage.googleapis.com` and
+`www.cisa.gov` (a proxy can be set with the usual `HTTPS_PROXY` variable for the worker), and about 1 GB free in
+`/tmp` while a download is imported. Update agents to 0.7.0 (Agents → Update outdated agents) for full coverage.
+Set `VCENTRAL_VULN_ENABLED=false` to switch it off. Most open findings on Linux usually have **no fix yet** from the
+distribution; use the *Fix available* filter / *Fixable* view to see what updating will actually remove.
+
+## Agent version vs vCentral version
+
+The agent has its own version in `agent/VERSION` (currently 0.8.1). It changes only when the agent itself changes,
+so upgrading vCentral does **not** ask you to update every agent. An agent is "outdated" only when it is older than
+the build vCentral carries; newer or equal agents are left alone. (A test, `tests/test_agent_version.py`, fails if
+agent code changes without a version bump, so updates are never missed either.)
+
+## When an agent install fails
+
+The install window explains failures in plain words (what happened, why, how to fix), with the exact error under
+*Technical details*. Common ones: the VM cannot reach vCentral on TCP 443, wrong login, sudo broken or not allowed,
+security software blocking the agent, and **certificate mismatches**. For the latter vCentral checks which side is
+wrong: if vCentral itself serves an unexpected certificate it tells you to reload nginx; if the VM receives a
+different certificate than vCentral serves, security software on the VM (DLP, antivirus web protection, a proxy) is
+inspecting HTTPS. Best fix: exclude the vCentral address from HTTPS inspection. Alternative: **Try again without
+certificate pinning**: the agent then trusts the certificates the VM trusts (including the inspection product's),
+which works but lets that product see the agent's traffic.
+
 ## Infrastructure (vCenter and ESXi hosts)
 
 The **Infrastructure** page keeps vCenter and the hosts apart from the VM list (the VM running vCenter is tagged
@@ -357,10 +513,10 @@ Keep a copy of `.env` with your backups. It holds the session secret and the dat
 ## Security notes
 
 - Sign-in sessions use an HttpOnly, SameSite=Strict cookie over HTTPS. State-changing requests also need a custom header, which blocks cross-site form submissions.
-- Five failed sign-ins for the same user from the same address lock that pair out for 15 minutes.
+- Five failed sign-ins for the same user from the same address lock that pair out for 15 minutes; ten in a row from any address lock the account itself (see Security above).
 - Passwords are stored with bcrypt and must be at least 10 characters. New and reset accounts must set their own password at first sign-in. Changing a role, disabling an account or resetting a password signs that user out everywhere.
 - CSV exports neutralise spreadsheet formulas in VM names and notes.
-- The vCenter password is stored in `.env`. Keep that file at `chmod 600` and use a dedicated read-only service account.
+- The vCenter password is stored in `.env`. Keep that file at `chmod 600` and use a dedicated service account with only the privileges vCentral needs (read-only, plus Guest operations, Install VMware Tools and Inject USB HID scan codes if you use those features).
 
 ## Configuration reference
 

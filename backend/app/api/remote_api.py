@@ -1,4 +1,6 @@
 """Remote access: browser SSH/RDP sessions (through guacd) and VMware Remote Console links."""
+import ipaddress
+import socket
 import asyncio
 import logging
 import time
@@ -13,6 +15,8 @@ from sqlalchemy.orm import Session
 from ..audit import audit
 from ..config import get_settings
 from ..db import SessionLocal, get_db
+from ..networks import infra_addresses, subnets as network_subnets
+from ..state import get_state
 from ..models import VM, Agent, User
 from ..remote import (DEFAULT_PORTS, GuacError, LiveSession, Ticket, connection_params, encode, guacd_handshake,
                       live_sessions, probe, tickets)
@@ -36,14 +40,40 @@ class SessionIn(BaseModel):
     timezone: str | None = Field(None, max_length=64)
 
 
+def _blocked_targets(db: Session) -> set[str]:
+    """Addresses a session must never go to, whatever a VM reports about itself: vCentral's own server, vCenter,
+    ESXi hosts, gateways and DNS servers."""
+    blocked = {i["ip"] for i in get_state(db, "network_infra").get("items", [])} | {i["ip"] for i in infra_addresses(db)}
+    try:
+        blocked |= {ai[4][0] for ai in socket.getaddrinfo(socket.gethostname(), None)}
+    except OSError:
+        pass
+    return blocked
+
+
+def _usable_target(ip: str, nets, blocked: set[str]) -> bool:
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified or a.is_reserved or ip in blocked:
+        return False
+    return not nets or any(a in n for n in nets)  # inside the networks vCentral manages, when any are set
+
+
 def vm_addresses(db: Session, vm: VM) -> list[str]:
-    """Addresses vCentral knows for this VM; sessions may only go to these (vCentral is not a general proxy)."""
+    """Addresses vCentral knows for this VM; sessions may only go to these (vCentral is not a general proxy).
+
+    IPs come from VMware Tools and the agent, i.e. from the guest itself, so a compromised VM could claim any
+    address: loopback, vCentral's own, vCenter / ESXi / gateway addresses and anything outside the managed networks
+    are therefore never allowed."""
     ips = [vm.primary_ip] + list(vm.ip_addresses or []) + list(vm.last_known_ips or [])
     for a in db.scalars(select(Agent).where(Agent.vm_id == vm.id, Agent.status == "active")):
         ips += list(a.ips or [])
+    nets, blocked = network_subnets(db), _blocked_targets(db)
     seen = []
     for ip in ips:
-        if ip and ip not in seen:
+        if ip and ip not in seen and _usable_target(ip, nets, blocked):
             seen.append(ip)
     return seen
 
@@ -85,6 +115,8 @@ async def start_session(vm_id: int, body: SessionIn, request: Request, user: Use
         raise HTTPException(503, "The remote access service (guacd) is not running on the vCentral server. "
                                  "Re-run deploy/native/install.sh, or: sudo systemctl start guacd")
     port = body.port or DEFAULT_PORTS[body.protocol]
+    if port != DEFAULT_PORTS[body.protocol] and user.role != "admin":
+        raise HTTPException(403, f"Only admins can connect to a port other than {DEFAULT_PORTS[body.protocol]}")
     params = connection_params(body.protocol, body.host, port, body.username, body.password, body.domain,
                                body.security)
     key = tickets.add(Ticket(user_id=user.id, username=user.username, vm_id=vm_id, vm_name=vm_name,

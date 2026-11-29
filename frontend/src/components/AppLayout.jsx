@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Outlet, useLocation, useNavigate } from 'react-router-dom'
-import { App, Button, Drawer, Dropdown, Grid, Layout, Menu, Space, Tag, Tooltip, Typography } from 'antd'
+import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { App, Badge, Button, Drawer, Dropdown, Grid, Layout, Menu, Space, Tag, Tooltip, Typography } from 'antd'
 import {
-  AuditOutlined, CloudServerOutlined, HddOutlined, ClusterOutlined, CodeOutlined, IdcardOutlined, PlayCircleOutlined, RocketOutlined, ScheduleOutlined, DashboardOutlined, HistoryOutlined, KeyOutlined, LogoutOutlined, MenuOutlined,
+  AppstoreAddOutlined, AuditOutlined, RadarChartOutlined, CheckSquareOutlined, CloudServerOutlined, HddOutlined, SafetyCertificateOutlined, ClusterOutlined, CodeOutlined, IdcardOutlined, PlayCircleOutlined, RocketOutlined, ScheduleOutlined, DashboardOutlined, HistoryOutlined, KeyOutlined, LogoutOutlined, MenuOutlined,
   FileTextOutlined, MoonOutlined, SettingOutlined, SunOutlined, SyncOutlined, TeamOutlined, UserOutlined, ApartmentOutlined,
 } from '@ant-design/icons'
 import { api } from '../api'
@@ -92,10 +92,20 @@ export default function AppLayout() {
   const mobile = !useMedia('(min-width: 768px)')
   const collapsed = !mobile && !useMedia('(min-width: 992px)')
 
+  const [pendingApprovals, setPendingApprovals] = useState(0)
+  useEffect(() => {
+    const load = () => api.get('/api/approvals', { status: 'pending' }).then((d) => setPendingApprovals(d.pending), () => {})
+    load()
+    const t = setInterval(load, 60000)
+    return () => clearInterval(t)
+  }, [location.pathname])
+
   const items = [
     { key: '/', icon: <DashboardOutlined />, label: 'Dashboard' },
+    { key: '/deep-dive', icon: <RadarChartOutlined />, label: 'Deep dive' },
     { key: '/vms', icon: <ClusterOutlined />, label: 'Virtual machines' },
     { key: '/infrastructure', icon: <HddOutlined />, label: 'Infrastructure' },
+    { key: '/vulnerabilities', icon: <SafetyCertificateOutlined />, label: 'Vulnerabilities' },
     { key: '/network', icon: <ApartmentOutlined />, label: 'IP & subnets' },
     { key: '/agents', icon: <CloudServerOutlined />, label: 'Agents' },
     { key: '/onboarding', icon: <RocketOutlined />, label: 'Onboarding' },
@@ -104,7 +114,12 @@ export default function AppLayout() {
     ...(can('admin', 'operator') ? [
       { key: '/scripts', icon: <CodeOutlined />, label: 'Script library' },
       { key: '/schedules', icon: <ScheduleOutlined />, label: 'Schedules' },
+      { key: '/software', icon: <AppstoreAddOutlined />, label: 'Software' },
     ] : []),
+    {
+      key: '/approvals', icon: <CheckSquareOutlined />,
+      label: <span>Approvals{pendingApprovals > 0 && <Badge count={pendingApprovals} size="small" style={{ marginInlineStart: 8 }} />}</span>,
+    },
     { key: '/reports', icon: <FileTextOutlined />, label: 'Reports' },
     { key: '/activity', icon: <HistoryOutlined />, label: 'Activity' },
     ...(can('admin', 'operator') ? [{ type: 'divider' }, { key: '/settings', icon: <SettingOutlined />, label: 'Settings' }] : []),
@@ -119,10 +134,11 @@ export default function AppLayout() {
   const border = `1px solid ${dark ? '#303030' : '#f0f0f0'}`
 
   const brand = (showName) => (
-    <div style={{ padding: showName ? '18px 20px' : '18px 0', textAlign: showName ? 'left' : 'center', fontWeight: 700, fontSize: 18, whiteSpace: 'nowrap' }}>
-      <img src="/favicon.svg" alt="vCentral" width={22} style={{ verticalAlign: -5, marginRight: showName ? 10 : 0 }} />
+    <Link to="/" onClick={() => setDrawerOpen(false)} aria-label="vCentral: go to the dashboard"
+      style={{ display: 'block', color: 'inherit', padding: showName ? '18px 20px' : '18px 0', textAlign: showName ? 'left' : 'center', fontWeight: 700, fontSize: 18, whiteSpace: 'nowrap' }}>
+      <img src="/favicon.svg" alt="" width={22} style={{ verticalAlign: -5, marginRight: showName ? 10 : 0 }} />
       {showName && 'vCentral'}
-    </div>
+    </Link>
   )
   const menu = (
     <Menu

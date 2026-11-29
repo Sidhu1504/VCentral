@@ -98,7 +98,9 @@ def test_owner_priority_and_retry():
         assert (b.owner, b.owner_source) == ("bob", "attribute")
         assert old.owner is None and not old.owner_checked  # still inside retry window
 
-        old.first_seen_at = utcnow() - timedelta(hours=1)
+        # Past the retry window for every VM (creators are looked up too, also for VMs whose owner is known).
+        for v in db.query(VM):
+            v.first_seen_at = utcnow() - timedelta(hours=1)
         db.commit()
         run_sync(db, c, s)
         assert db.query(VM).filter_by(uuid="c").one().owner_checked

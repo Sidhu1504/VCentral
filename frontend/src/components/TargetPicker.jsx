@@ -26,7 +26,7 @@ export function TargetPicker({ value, onChange, allowVms = true }) {
       ) : (
         <Space wrap>
           <Select style={{ width: 150 }} value={value.os_family || 'all'} onChange={(v) => onChange({ ...value, os_family: v === 'all' ? null : v })}
-            options={[{ value: 'all', label: 'Linux and Windows' }, { value: 'linux', label: 'Linux only' }, { value: 'windows', label: 'Windows only' }]} />
+            options={[{ value: 'all', label: 'All systems' }, { value: 'linux', label: 'Linux only' }, { value: 'windows', label: 'Windows only' }, { value: 'bsd', label: 'FreeBSD / pfSense only' }]} />
           <Input allowClear placeholder="Name or folder contains" style={{ width: 210 }} value={value.search || ''}
             onChange={(e) => onChange({ ...value, search: e.target.value })} />
           <Checkbox checked={!!value.critical} onChange={(e) => onChange({ ...value, critical: e.target.checked })}>Critical VMs only</Checkbox>

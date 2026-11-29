@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from ..audit import audit
 from ..config import get_settings
+from ..networks import subnets as network_subnets
 from ..db import get_db, iso, utcnow
 from ..models import NotificationLog, User
 from ..notify import chat_configured, email_configured, send_chat, send_email
@@ -25,7 +26,7 @@ def status(db: Session = Depends(get_db), _: User = Depends(require_viewer)):
         "sync_interval_seconds": runtime()["sync_interval_seconds"],
         "sync": get_state(db, "sync"),
         "sync_request": get_state(db, "sync_request"),
-        "subnets": [str(n) for n in s.subnet_list],
+        "subnets": [str(n) for n in network_subnets(db)],
     }
 
 
@@ -69,6 +70,8 @@ class SettingsIn(BaseModel):
     agent_report_interval_seconds: int | None = None
     agent_inventory_interval_seconds: int | None = None
     ip_scan_interval_minutes: int | None = None
+    approval_required: bool | None = None
+    approval_self_allowed: bool | None = None
     onboarding: PolicyIn | None = None
     signup: SignupPolicyIn | None = None
 
@@ -79,6 +82,7 @@ def put_runtime_settings(body: SettingsIn, request: Request, db: Session = Depen
     changes = body.model_dump(exclude_none=True, exclude={"onboarding", "signup"})
     signup = body.signup.model_dump(exclude_none=True) if body.signup else {}
     policy = body.onboarding.model_dump(exclude_none=True) if body.onboarding else {}
+    before = runtime()
     try:
         save_runtime(db, changes)
         if policy:
@@ -89,6 +93,16 @@ def put_runtime_settings(body: SettingsIn, request: Request, db: Session = Depen
         raise HTTPException(400, str(exc))
     audit(db, request, user.username, "update_settings", **changes, **{f"onboarding.{k}": v for k, v in policy.items()},
           **{f"signup.{k}": v for k, v in signup.items()})
+    weakened = [k for k in ("approval_required", "approval_self_allowed")
+                if k in changes and changes[k] != before.get(k)]
+    if weakened:
+        # Approval rules are a safety control: every admin hears about a change, whoever made it.
+        s = get_settings()
+        if email_configured() and s.admin_email_list:
+            send_email(db, s.admin_email_list, "vCentral: approval rules changed",
+                       f"{user.username} changed: " + ", ".join(f"{k} -> {changes[k]}" for k in weakened) +
+                       ". If this was not agreed, change it back on the Settings page and check the audit log.",
+                       kind="security")
     db.commit()
     return _settings_out(db)
 

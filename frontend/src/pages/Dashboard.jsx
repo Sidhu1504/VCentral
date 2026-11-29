@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Alert, Card, Col, Empty, List, Progress, Row, Skeleton, Space, Statistic, Table, Tag, Tooltip, Typography } from 'antd'
+import { Alert, Card, Col, Empty, List, Progress, Row, Skeleton, Space, Statistic, Tag, Tooltip, Typography } from 'antd'
+import Table from '../components/ResizableTable'
 import { CheckCircleFilled, CloseCircleFilled, ExclamationCircleFilled } from '@ant-design/icons'
 import { api } from '../api'
 import Chart, { axisStyle, baseOption, useViz } from '../components/Chart'

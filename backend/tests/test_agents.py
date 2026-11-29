@@ -112,10 +112,24 @@ def test_clone_detection_and_reinstall(client):
     # Same credentials reported from a machine with a different BIOS UUID (cloned disk)
     assert report(client, first["secret"], bios="11111111-2222-3333-4444-555555555555").status_code == 409
 
-    # Reinstall on the same machine replaces the old agent
+    # A reusable token never replaces a VM's existing agent (anyone holding it could claim another VM's BIOS UUID):
+    # the new agent stays unlinked and the old one keeps working until an admin decides.
     second = enroll(client, token).json()
     agents = {a["agent_id"]: a for a in client.get("/api/agents").json()}
-    assert agents[first["agent_id"]]["state"] == "revoked" and agents[second["agent_id"]]["state"] == "offline"
+    assert agents[first["agent_id"]]["state"] != "revoked" and agents[first["agent_id"]]["vm_name"] == "web01"
+    assert agents[second["agent_id"]]["vm_name"] is None
+    assert report(client, first["secret"]).status_code == 200
+
+    # A one-time token made for this VM (install command / VMware Tools push) does replace it.
+    with SessionLocal() as db:
+        from app.models import EnrollmentToken
+        from app.agents import sha256_hex
+        db.add(EnrollmentToken(name="for web01", token_hash=sha256_hex("vct_bound"), prefix="vct_bound", max_uses=1,
+                               vm_id=vm_id("web01"), expires_at=utcnow() + timedelta(hours=1)))
+        db.commit()
+    third = enroll(client, "vct_bound").json()
+    agents = {a["agent_id"]: a for a in client.get("/api/agents").json()}
+    assert agents[first["agent_id"]]["state"] == "revoked" and agents[third["agent_id"]]["vm_name"] == "web01"
     assert report(client, first["secret"]).status_code == 401
 
 

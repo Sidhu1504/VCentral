@@ -3,10 +3,8 @@
 package main
 
 import (
-	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"time"
@@ -35,16 +33,7 @@ func installBinPath() string {
 
 func isAdmin() bool { return windows.GetCurrentProcessToken().IsElevated() }
 
-// restrictPermissions limits the folder (and the secret inside) to SYSTEM and Administrators.
-// SIDs are used instead of names so this works on non-English Windows.
-func restrictPermissions(dir string) error {
-	out, err := exec.Command("icacls", dir, "/inheritance:r",
-		"/grant:r", "*S-1-5-18:(OI)(CI)F", "/grant:r", "*S-1-5-32-544:(OI)(CI)F").CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("icacls: %v: %s", err, out)
-	}
-	return nil
-}
+// restrictPermissions, hardenDataDir and verifyPrivateDir are in secure_windows.go.
 
 // setupLogging sends logs to %ProgramData%\vCentral\agent.log when running as a service.
 func setupLogging() {

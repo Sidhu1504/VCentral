@@ -27,6 +27,18 @@ const FIELDS = [
     help: 'How often the vCentral server checks every address in your subnets (ping, plus its ARP table) to find addresses used by things that are not VMs: gateways, printers, firewalls, laptops. Off means the IP page only uses what vCenter knows.',
     format: (m) => (m === 0 ? 'Off' : m >= 60 ? '1 h' : `${m} min`),
   },
+  {
+    key: 'approval_required',
+    label: 'Approval for patching and software installs',
+    help: 'When on, "Install updates" and software deployments wait on the Approvals page until an admin approves them. Ad-hoc scripts and library scripts are not affected.',
+    format: (v) => (v ? 'Required' : 'Not required'),
+  },
+  {
+    key: 'approval_self_allowed',
+    label: 'Who may approve',
+    help: 'A second admin (four-eyes) is safer. Allow self-approval only if your team has a single admin.',
+    format: (v) => (v ? 'Any admin, including the requester' : 'Another admin'),
+  },
 ]
 
 export default function Settings() {

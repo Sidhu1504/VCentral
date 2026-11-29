@@ -130,6 +130,8 @@ var skipFSTypes = map[string]bool{
 	"tmpfs": true, "devtmpfs": true, "overlay": true, "squashfs": true, "proc": true, "sysfs": true,
 	"nsfs": true, "tracefs": true, "autofs": true, "ramfs": true, "efivarfs": true, "iso9660": true,
 	"cdfs": true, "udf": true, "nfs": true, "nfs4": true, "cifs": true, "smbfs": true, "fuse.sshfs": true,
+	// FreeBSD
+	"devfs": true, "fdescfs": true, "procfs": true, "linprocfs": true, "linsysfs": true, "nullfs": true, "cd9660": true,
 }
 
 func diskUsage() []DiskUsage {
@@ -195,13 +197,18 @@ func diskIOTotals() (read, write uint64) {
 				continue
 			}
 		}
+		if runtime.GOOS == "freebsd" && (strings.HasPrefix(name, "cd") || strings.HasPrefix(name, "pass") ||
+			strings.HasPrefix(name, "md")) {
+			continue // optical, SCSI pass-through and memory disks
+		}
 		read += s.ReadBytes
 		write += s.WriteBytes
 	}
 	return
 }
 
-var skipNICPrefixes = []string{"lo", "loopback", "isatap", "teredo", "veth", "docker", "br-", "virbr", "cni", "flannel", "cali"}
+var skipNICPrefixes = []string{"lo", "loopback", "isatap", "teredo", "veth", "docker", "br-", "virbr", "cni", "flannel", "cali",
+	"pflog", "pfsync", "enc0"} // FreeBSD / pfSense: packet-filter log, state sync and IPsec pseudo-interfaces
 
 func netTotals() (rx, tx uint64) {
 	counters, err := gnet.IOCounters(true)

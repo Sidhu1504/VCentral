@@ -20,6 +20,13 @@ class Settings(BaseSettings):
     vcenter_password: str = ""
     vcenter_verify_ssl: bool = True
     # Optional SSO account for managing vCenter's own services (Infrastructure page); defaults to the account above.
+    # Vulnerability management: daily download of OSV / CISA KEV data for the fleet's Linux distributions.
+    vuln_enabled: bool = True
+    approval_required: bool = True
+    approval_self_allowed: bool = False
+    # Software library: where uploaded installers are kept, and the largest upload accepted.
+    software_dir: str = "/var/lib/vcentral/software"
+    software_max_mb: int = 4096
     appliance_user: str = ""
     appliance_password: str = ""
     owner_attribute: str = "Owner"  # vCenter custom attribute that, if set, defines the VM owner
@@ -36,7 +43,7 @@ class Settings(BaseSettings):
 
     # Self sign-up on the login page. New accounts always get the read-only Viewer role.
     # Admins can change both on the Settings page; these are the starting values.
-    signup_enabled: bool = True
+    signup_enabled: bool = False  # self sign-up is off unless an admin turns it on (Settings page)
     signup_requires_approval: bool = True
 
     # Browser SSH / RDP through guacd (Apache Guacamole's proxy), installed next to vCentral.
@@ -75,6 +82,9 @@ class Settings(BaseSettings):
     admin_username: str = "admin"
     admin_password: str = ""  # initial admin password; random one is generated and logged if empty
     session_hours: int = 8
+    api_docs: bool = False  # interactive API docs at /api/docs (off in production)
+    session_idle_minutes: int = 30  # signed out after this long without using vCentral
+    account_lock_failures: int = 10  # wrong passwords in a row (from any address) before the account is locked
     cookie_secure: bool = True
 
     @property

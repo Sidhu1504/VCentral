@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { Alert, App, Breadcrumb, Button, Card, Collapse, Descriptions, Drawer, Popconfirm, Segmented, Skeleton, Space, Table, Tag, Tooltip, Typography } from 'antd'
-import { DownloadOutlined } from '@ant-design/icons'
+import { Alert, App, Breadcrumb, Button, Card, Collapse, Descriptions, Drawer, Popconfirm, Segmented, Skeleton, Space, Tag, Tooltip, Typography } from 'antd'
+import Table from '../components/ResizableTable'
+import { DeleteOutlined, DownloadOutlined } from '@ant-design/icons'
 import { api } from '../api'
 import { useAuth } from '../auth'
 import { codeStyle } from '../components/NewTaskModal'
@@ -109,6 +110,21 @@ export default function TaskDetail() {
                 </Tooltip>
               </Popconfirm>
             )}
+            {can('admin') && task.state !== 'running' && (
+              <Popconfirm title="Delete this task?" description="Removes the task and its per-VM output. The audit log keeps a record."
+                okText="Delete" okButtonProps={{ danger: true }}
+                onConfirm={async () => {
+                  try {
+                    await api.post('/api/tasks/delete', { task_ids: [task.id] })
+                    message.success('Task deleted')
+                    navigate('/tasks')
+                  } catch (e) {
+                    message.error(e.message)
+                  }
+                }}>
+                <Tooltip title="Delete this task and its results"><Button danger icon={<DeleteOutlined />}>Delete</Button></Tooltip>
+              </Popconfirm>
+            )}
             {task.kind === 'script' && canRerun && task.state !== 'running' && (
               <>
                 {failed > 0 && (
@@ -136,7 +152,28 @@ export default function TaskDetail() {
           <Descriptions.Item label="Started by">{task.created_by}, {fmtDate(task.created_at)}</Descriptions.Item>
           <Descriptions.Item label={<HelpLabel tip="A script still running after this long is stopped and marked Timed out.">Timeout</HelpLabel>}>{task.timeout_seconds}s</Descriptions.Item>
           <Descriptions.Item label={<HelpLabel tip="VMs whose agent has not picked the task up by then are marked Expired and do not run it.">Waiting runs expire</HelpLabel>}>{fmtDate(task.expires_at)}</Descriptions.Item>
-          <Descriptions.Item label="Kind">{task.kind === 'update' ? 'Agent update' : task.script_id ? 'Library script' : 'Ad-hoc script'}</Descriptions.Item>
+          <Descriptions.Item label="Kind">
+            {task.kind === 'update' ? 'Agent update' : task.purpose === 'patch' ? 'Patching' : task.purpose === 'software' ? 'Software install'
+              : task.script_id ? 'Library script' : 'Ad-hoc script'}
+          </Descriptions.Item>
+          {task.purpose === 'patch' && task.options && (
+            <Descriptions.Item label="Patching">
+              {task.options.mode === 'all' ? 'All updates' : 'Security updates'} · reboot {task.options.reboot}
+              {task.options.exclude?.length > 0 && <> · excluding {task.options.exclude.join(', ')}</>}
+            </Descriptions.Item>
+          )}
+          {task.files?.length > 0 && (
+            <Descriptions.Item label={<HelpLabel tip="Downloaded by each agent and checked against this SHA-256 before the install script runs.">File</HelpLabel>}>
+              <Tooltip title={`SHA-256 ${task.files[0].sha256}`}>{task.files[0].name}</Tooltip> ({(task.files[0].size / 1048576).toFixed(1)} MB)
+            </Descriptions.Item>
+          )}
+          {task.not_before && <Descriptions.Item label={<HelpLabel tip="Maintenance window: agents do not start before this time.">Not before</HelpLabel>}>{fmtDate(task.not_before)}</Descriptions.Item>}
+          {task.approval && (
+            <Descriptions.Item label="Approval">
+              {task.approval === 'pending' ? <Link to="/approvals"><Tag color="gold">waiting for an admin</Tag></Link>
+                : <><Tag color={task.approval === 'approved' ? 'success' : 'error'}>{task.approval}</Tag>by {task.approved_by}{task.approval_note ? `: ${task.approval_note}` : ''}</>}
+            </Descriptions.Item>
+          )}
         </Descriptions>
         {(task.linux_script || task.windows_script) && (
           <Collapse ghost size="small" items={[{
@@ -156,7 +193,16 @@ export default function TaskDetail() {
           onRow={(r) => (can('admin', 'operator') && !['pending', 'skipped'].includes(r.status) ? { onClick: () => setRunId(r.id), style: { cursor: 'pointer' } } : {})}
           columns={[
             { title: 'VM', dataIndex: 'vm_name', ellipsis: true, render: (v, r) => <Space size={6}><OsIcon family={r.os_family} />{r.vm_id ? <Link to={`/vms/${r.vm_id}`} onClick={(e) => e.stopPropagation()}>{v}</Link> : v}</Space> },
-            { title: 'Status', dataIndex: 'status', width: 150, render: (s, r) => <Space size={4}><RunStatusTag status={s} />{r.cancel_requested && ACTIVE.includes(s) && <Tag>cancelling</Tag>}</Space> },
+            {
+              title: 'Status', dataIndex: 'status', width: 190,
+              render: (s, r) => (
+                <Space size={4} wrap>
+                  <RunStatusTag status={s} />
+                  {r.cancel_requested && ACTIVE.includes(s) && <Tag>cancelling</Tag>}
+                  {r.reboot_required && <Tooltip title="The updates or installer need a reboot to finish; it was not rebooted (or a reboot is scheduled)."><Tag color="orange">reboot needed</Tag></Tooltip>}
+                </Space>
+              ),
+            },
             { title: 'Exit code', dataIndex: 'exit_code', width: 100, render: (v) => (v === null || v === undefined ? '—' : v) },
             { title: 'Duration', key: 'd', width: 110, render: (_, r) => (r.started_at ? fmtDuration(r.started_at, r.finished_at) : '—') },
             { title: 'Output', dataIndex: 'output_size', width: 110, render: (n) => (n ? `${n < 1024 ? n + ' B' : Math.round(n / 1024) + ' KB'}` : '—') },

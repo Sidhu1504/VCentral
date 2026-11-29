@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Alert, App, Button, Card, Progress, Table, Tag, Tooltip } from 'antd'
-import { PlayCircleOutlined } from '@ant-design/icons'
+import { Alert, App, Button, Card, Popconfirm, Progress, Space, Tag, Tooltip, Typography } from 'antd'
+import Table from '../components/ResizableTable'
+import { DeleteOutlined, PlayCircleOutlined } from '@ant-design/icons'
 import { api } from '../api'
 import { useAuth } from '../auth'
 import NewTaskModal from '../components/NewTaskModal'
@@ -48,6 +49,19 @@ export default function Tasks() {
   const [status, setStatus] = useState(null)
   const [page, setPage] = useState(1)
   const [open, setOpen] = useState(false)
+  const [selected, setSelected] = useState([])
+  const admin = can('admin')
+  const remove = async (ids) => {
+    try {
+      const r = await api.post('/api/tasks/delete', { task_ids: ids })
+      message.success(`Deleted ${r.deleted} task${r.deleted === 1 ? '' : 's'}` +
+        (r.skipped_running ? `; ${r.skipped_running} still running (cancel ${r.skipped_running === 1 ? 'it' : 'them'} first)` : ''))
+      setSelected([])
+      load()
+    } catch (e) {
+      message.error(e.message)
+    }
+  }
   const load = useCallback(() => api.get('/api/tasks', { page, page_size: 25 }).then(setData, (e) => message.error(e.message)), [page, message])
   useEffect(() => {
     load()
@@ -66,8 +80,20 @@ export default function Tasks() {
           </Tooltip>
         )} />
       {status && !status.enabled && <Alert type="warning" showIcon style={{ marginBottom: 16 }} message="Tasks are disabled" description={status.reason} />}
-      <Card size="small">
+      <Card size="small"
+        title={admin && selected.length > 0 && (
+          <Space>
+            <Typography.Text>{selected.length} selected</Typography.Text>
+            <Popconfirm title={`Delete ${selected.length} task${selected.length === 1 ? '' : 's'}?`}
+              description="Removes the tasks and their per-VM output. Running tasks are kept (cancel them first). The audit log keeps a record."
+              okText="Delete" okButtonProps={{ danger: true }} onConfirm={() => remove(selected)}>
+              <Button size="small" danger icon={<DeleteOutlined />}>Delete selected</Button>
+            </Popconfirm>
+            <Button size="small" type="link" onClick={() => setSelected([])}>Clear</Button>
+          </Space>
+        )}>
         <Table rowKey="id" size="small" dataSource={data.items} scroll={{ x: 900 }}
+          rowSelection={admin ? { selectedRowKeys: selected, onChange: setSelected, preserveSelectedRowKeys: true } : undefined}
           pagination={{ current: page, pageSize: 25, total: data.total, showSizeChanger: false, onChange: setPage, hideOnSinglePage: true }}
           locale={{ emptyText: can('admin', 'operator') ? 'No tasks yet. Use “Run a task”, or Run on a script in the library.' : 'No tasks yet.' }}
           columns={[
@@ -77,6 +103,17 @@ export default function Tasks() {
             { title: 'Targets', dataIndex: 'targets', width: 220, ellipsis: true, render: describeTargets },
             { title: 'By', dataIndex: 'created_by', width: 160, ellipsis: true },
             { title: 'When', dataIndex: 'created_at', width: 140, render: (v) => <Tooltip title={fmtDate(v)}>{fmtAgo(v)}</Tooltip> },
+            ...(admin ? [{
+              title: '', key: 'del', width: 60, fixed: 'right',
+              render: (_, t) => (t.state === 'running'
+                ? <Tooltip title="Still running: cancel it on its page first, then delete."><Button size="small" type="text" icon={<DeleteOutlined />} disabled /></Tooltip>
+                : (
+                  <Popconfirm title={`Delete “${t.name}”?`} description="Removes the task and its per-VM output. The audit log keeps a record."
+                    okText="Delete" okButtonProps={{ danger: true }} onConfirm={() => remove([t.id])}>
+                    <Tooltip title="Delete this task and its results"><Button size="small" type="text" danger icon={<DeleteOutlined />} aria-label="Delete task" /></Tooltip>
+                  </Popconfirm>
+                )),
+            }] : []),
           ]} />
       </Card>
       {open && <NewTaskModal open onClose={() => { setOpen(false); load() }} />}
