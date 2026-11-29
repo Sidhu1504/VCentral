@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { App, Badge, Button, Drawer, Dropdown, Grid, Layout, Menu, Space, Tag, Tooltip, Typography } from 'antd'
 import {
-  AppstoreAddOutlined, AuditOutlined, RadarChartOutlined, CheckSquareOutlined, CloudServerOutlined, HddOutlined, SafetyCertificateOutlined, ClusterOutlined, CodeOutlined, IdcardOutlined, PlayCircleOutlined, RocketOutlined, ScheduleOutlined, DashboardOutlined, HistoryOutlined, KeyOutlined, LogoutOutlined, MenuOutlined,
+  AppstoreAddOutlined, AuditOutlined, RadarChartOutlined, CheckSquareOutlined, CloudServerOutlined, HddOutlined, SafetyCertificateOutlined, ClusterOutlined, CodeOutlined, IdcardOutlined, PlayCircleOutlined, RocketOutlined, ScheduleOutlined, DashboardOutlined, HistoryOutlined, QuestionCircleOutlined, KeyOutlined, LogoutOutlined, MenuOutlined,
   FileTextOutlined, MoonOutlined, SettingOutlined, SunOutlined, SyncOutlined, TeamOutlined, UserOutlined, ApartmentOutlined,
 } from '@ant-design/icons'
 import { api } from '../api'
@@ -122,6 +122,7 @@ export default function AppLayout() {
     },
     { key: '/reports', icon: <FileTextOutlined />, label: 'Reports' },
     { key: '/activity', icon: <HistoryOutlined />, label: 'Activity' },
+    { key: '/help', icon: <QuestionCircleOutlined />, label: 'Help' },
     ...(can('admin', 'operator') ? [{ type: 'divider' }, { key: '/settings', icon: <SettingOutlined />, label: 'Settings' }] : []),
     ...(can('admin')
       ? [

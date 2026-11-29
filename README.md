@@ -2,6 +2,10 @@
 
 One web console for every VM in your vSphere environment. It shows which VMs exist, who owns them, whether they are on, which IP they hold, and how much CPU, memory and disk they use. It also records each change as it happens.
 
+**New to vCentral?** Read the [user guide](docs/USER_GUIDE.md): every page, the everyday jobs step by step, the terms
+used, and troubleshooting. The same guide is under **Help** in the app's menu. This README covers installation and
+configuration.
+
 vCentral reads VM data from vCenter, which needs no credentials inside the VMs. The optional **vCentral agent** adds in-guest detail: real memory use, every disk, network and disk throughput, top processes, installed software, services and open ports.
 
 ## What's included
@@ -129,7 +133,7 @@ Docker install: `docker compose exec app python -m app.cli report tools`.
 ## Sign-up
 
 The login page has **Create an account**. Accounts created there always get the **Viewer** role (read-only); only an admin can give a different role (Users → Edit). On **Settings → Sign-up**, admins choose:
-- **Allow sign-up** (on by default).
+- **Allow sign-up** (off by default; `VCENTRAL_SIGNUP_ENABLED` sets the starting value).
 - **New accounts need admin approval** (on by default; recommended). Requests appear at the top of **Users** with Approve / Reject, and the admin team is told by Google Chat or email when those are set up. Until approved, the person cannot sign in.
 
 Viewers can see every VM's IPs and owners and agent inventories (software, services, open ports); they see task names and status but not scripts or output. Keep approval on unless everyone who can reach vCentral should see that. Sign-ups are limited to 5 per IP address per hour and are recorded in the audit log.

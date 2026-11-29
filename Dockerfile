@@ -6,6 +6,8 @@ WORKDIR /ui
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
+# The in-app Help page bundles the user guide (imported as ../docs from the frontend).
+COPY docs/ /docs/
 RUN npm run build
 
 # --- build the agent for every platform -------------------------------------------------------

@@ -28,6 +28,7 @@ import Vulnerabilities from './pages/Vulnerabilities'
 import Software from './pages/Software'
 import Approvals from './pages/Approvals'
 import DeepDive from './pages/DeepDive'
+import Help from './pages/Help'
 
 function Root() {
   const { user, can } = useAuth()
@@ -55,6 +56,7 @@ function Root() {
         {can('admin', 'operator') && <Route path="software" element={<Software />} />}
         <Route path="approvals" element={<Approvals />} />
         <Route path="activity" element={<Activity />} />
+        <Route path="help" element={<Help />} />
         {can('admin') && <Route path="audit" element={<Audit />} />}
         {can('admin') && <Route path="users" element={<Users />} />}
         {can('admin', 'operator') && <Route path="settings" element={<Settings />} />}

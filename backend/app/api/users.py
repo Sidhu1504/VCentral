@@ -72,6 +72,7 @@ def update_user(user_id: int, body: UserUpdate, request: Request, db: Session = 
         check_password_policy(changes["password"])
         user.password_hash = hash_password(changes["password"])
         user.must_change_password = True
+        user.failed_logins, user.locked_until = 0, None  # a new password also lifts a lockout
     if {"role", "is_active", "password"} & changes.keys():
         user.token_version += 1  # sign the user out everywhere
     audit(db, request, admin.username, "update_user", target=user.username,
@@ -93,6 +94,18 @@ def delete_user(user_id: int, request: Request, db: Session = Depends(get_db),
     db.delete(user)
     audit(db, request, admin.username, "delete_user", target=user.username)
     db.commit()
+
+
+@router.post("/{user_id}/unlock")
+def unlock_user(user_id: int, request: Request, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
+    """Lift a lockout caused by too many wrong passwords (it also ends by itself)."""
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(404, "User not found")
+    user.failed_logins, user.locked_until = 0, None
+    audit(db, request, admin.username, "unlock_user", target=user.username)
+    db.commit()
+    return user_out(user)
 
 
 @router.post("/{user_id}/approve")

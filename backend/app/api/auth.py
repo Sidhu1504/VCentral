@@ -32,6 +32,7 @@ def user_out(user: User) -> dict:
         "role": user.role, "is_active": user.is_active, "must_change_password": user.must_change_password,
         "created_at": iso(user.created_at), "last_login_at": iso(user.last_login_at),
         "pending_approval": bool(user.pending_approval),
+        "locked_until": iso(user.locked_until) if user.locked_until and user.locked_until > utcnow() else None,
     }
 
 

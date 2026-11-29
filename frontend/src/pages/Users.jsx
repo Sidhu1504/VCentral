@@ -94,6 +94,15 @@ export default function Users() {
       message.error(e.message)
     }
   }
+  const unlock = async (u) => {
+    try {
+      await api.post(`/api/users/${u.id}/unlock`)
+      message.success(`${u.username} can sign in again`)
+      load()
+    } catch (e) {
+      message.error(e.message)
+    }
+  }
   const pending = users.filter((u) => u.pending_approval)
 
   const remove = async (u) => {
@@ -127,6 +136,7 @@ export default function Users() {
             title: 'Status', dataIndex: 'is_active',
             render: (a, u) => (u.pending_approval
               ? <Tooltip title="Signed up on the login page and cannot sign in until an admin approves."><Tag color="orange">Waiting for approval</Tag></Tooltip>
+              : u.locked_until ? <Tooltip title={`Too many wrong passwords. Unlocks by itself ${fmtAgo(u.locked_until)}, or click Unlock. Check the audit log for where the attempts came from.`}><Tag color="error">Locked</Tag></Tooltip>
               : !a ? <Tooltip title="Cannot sign in. Edit the user and turn Active back on to allow it."><Tag>Disabled</Tag></Tooltip>
                 : u.must_change_password ? <Tooltip title="Has a temporary password and must choose a new one at the next sign-in."><Tag color="warning">Must set password</Tag></Tooltip>
                   : <Tag color="success">Active</Tag>),
@@ -147,6 +157,11 @@ export default function Users() {
               </Space>
             ) : (
               <Space>
+                {u.locked_until && (
+                  <Tooltip title="Lift the lockout now. Check the audit log first: many wrong passwords can mean someone is guessing.">
+                    <Button size="small" onClick={() => unlock(u)}>Unlock</Button>
+                  </Tooltip>
+                )}
                 <Tooltip title="Change name, email or role, disable the account, or reset the password.">
                   <Button size="small" onClick={() => setModal({ open: true, user: u })}>Edit</Button>
                 </Tooltip>

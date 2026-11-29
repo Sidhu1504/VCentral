@@ -111,6 +111,18 @@ def test_account_lockout_idle_timeout_and_logout(client, monkeypatch):
         db.commit()
     assert client.post("/api/auth/login", headers=H, json={"username": "admin", "password": "NewAdminPass456"}).status_code == 200
 
+    # An admin sees a locked account and can lift the lockout.
+    client.post("/api/users", headers=H, json={"username": "bob", "password": "BobPassword123", "role": "viewer"})
+    with TestClient(app) as other:
+        for i in range(3):
+            other.post("/api/auth/login", headers={**H, "X-Real-IP": f"10.8.8.{i}"}, json={"username": "bob", "password": "nope-nope-nope"})
+        assert other.post("/api/auth/login", headers=H, json={"username": "bob", "password": "BobPassword123"}).status_code == 429
+        bob = next(u for u in client.get("/api/users").json() if u["username"] == "bob")
+        assert bob["locked_until"]
+        assert other.post(f"/api/users/{bob['id']}/unlock", headers=H).status_code in (401, 403)  # not an admin
+        assert client.post(f"/api/users/{bob['id']}/unlock", headers=H).json()["locked_until"] is None
+        assert other.post("/api/auth/login", headers=H, json={"username": "bob", "password": "BobPassword123"}).status_code == 200
+
     # Idle timeout: a session unused for longer than session_idle_minutes stops working.
     assert client.get("/api/auth/me").status_code == 200
     monkeypatch.setattr(security._settings, "session_idle_minutes", -1)
