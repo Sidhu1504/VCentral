@@ -26,6 +26,7 @@ CONCURRENCY = 128
 TIMEOUT = 1.0
 TCP_PORTS = (22, 80, 443, 445, 3389, 135, 53, 8080)
 FORGET_AFTER = timedelta(days=7)
+SCAN_VERSION = 2  # devices recorded by version 1 (stale ARP entries counted as alive) are dropped
 ARP_FILE = "/proc/net/arp"
 
 
@@ -167,6 +168,8 @@ def run_scan(db: Session, nets) -> dict:
     previous = get_state(db, "ip_scan").get("devices", {})
     devices = {}
     for ip, info in previous.items():
+        if info.get("v") != SCAN_VERSION:
+            continue  # found by the old method, which trusted stale ARP entries: re-learn it from this scan
         try:
             last = info.get("last_seen")
             if last and now - _parse(last) < FORGET_AFTER:
@@ -174,7 +177,8 @@ def run_scan(db: Session, nets) -> dict:
         except ValueError:
             pass
     for ip, info in found.items():
-        devices[ip] = {"last_seen": iso(now), "mac": info.get("mac") or devices.get(ip, {}).get("mac"), "via": info["via"]}
+        devices[ip] = {"last_seen": iso(now), "mac": info.get("mac") or devices.get(ip, {}).get("mac"), "via": info["via"],
+                       "v": SCAN_VERSION}
     state = {"finished_at": iso(now), "duration_seconds": round(time.monotonic() - started, 1),
              "scanned": len(addresses), "answered": len(found), "method": "ping" if icmp_allowed() else "tcp",
              "devices": devices}

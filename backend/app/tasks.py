@@ -160,10 +160,19 @@ def create_update_task(db: Session, *, created_by: str, agent_ids: list[int] | N
                 expires_at=now + timedelta(minutes=get_settings().task_expiry_minutes))
     db.add(task)
     db.flush()
+    names = dict(db.execute(select(VM.id, VM.name).where(VM.id.in_([a.vm_id for a in agents if a.vm_id]))).all()) if agents else {}
+    from .runtime import runtime
+    auto = runtime().get("agent_auto_update")
     for a in agents:
-        run = TaskRun(task_id=task.id, vm_id=a.vm_id, agent_id=a.id, vm_name=a.hostname or a.agent_uuid,
+        # The VM's name, not the guest hostname: VMs cloned without renaming share one (e.g. DESKTOP-XXXX).
+        run = TaskRun(task_id=task.id, vm_id=a.vm_id, agent_id=a.id, vm_name=names.get(a.vm_id) or a.hostname or a.agent_uuid,
                       os_family=a.os_family, status="pending", output="", created_at=now, updated_at=now)
-        if a.agent_version == latest:
+        if agent_ids is None and not is_online(a):
+            # "Update all": an offline agent would only wait here until the task expires.
+            run.status, run.finished_at = "skipped", now
+            run.error = ("Offline. It updates itself automatically when it is back online." if auto
+                         else "Offline. Run Update outdated agents again when it is back online.")
+        elif a.agent_version == latest:
             run.status, run.error, run.finished_at = "skipped", f"Already on {latest}", now
         elif not a.platform or a.platform not in (m.get("files") or {}):
             run.status, run.finished_at = "skipped", now

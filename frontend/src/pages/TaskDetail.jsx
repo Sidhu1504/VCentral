@@ -192,7 +192,7 @@ export default function TaskDetail() {
         <Table rowKey="id" size="small" dataSource={runs} pagination={{ pageSize: 50, hideOnSinglePage: true }} scroll={{ x: 800 }}
           onRow={(r) => (can('admin', 'operator') && !['pending', 'skipped'].includes(r.status) ? { onClick: () => setRunId(r.id), style: { cursor: 'pointer' } } : {})}
           columns={[
-            { title: 'VM', dataIndex: 'vm_name', ellipsis: true, render: (v, r) => <Space size={6}><OsIcon family={r.os_family} />{r.vm_id ? <Link to={`/vms/${r.vm_id}`} onClick={(e) => e.stopPropagation()}>{v}</Link> : v}</Space> },
+            { title: 'VM', dataIndex: 'vm_name', ellipsis: true, render: (v, r) => <Space size={6}><OsIcon family={r.os_family} />{r.vm_id ? <Link to={`/vms/${r.vm_id}`} onClick={(e) => e.stopPropagation()}>{v}</Link> : v}{r.hostname && <Tooltip title="Hostname inside the guest"><Typography.Text type="secondary" style={{ fontSize: 12 }}>{r.hostname}</Typography.Text></Tooltip>}</Space> },
             {
               title: 'Status', dataIndex: 'status', width: 190,
               render: (s, r) => (

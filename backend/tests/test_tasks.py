@@ -198,6 +198,25 @@ def test_agent_update_tasks(client):
     assert p["version"] == "0.2.0"
 
 
+def test_update_runs_use_vm_names_and_skip_offline_agents(client):
+    # Cloned VMs often share a guest hostname; runs must show which VM is which.
+    with SessionLocal() as db:
+        for a in db.query(Agent):
+            a.hostname = "DESKTOP-2TFM8TL"
+        db.query(Agent).filter_by(agent_uuid="uuid-win01").one().last_seen_at = utcnow() - timedelta(hours=2)
+        db.commit()
+    t = client.post("/api/agents/update", headers=H, json={"agent_ids": None}).json()
+    runs = runs_by_vm(client, t["id"])
+    assert set(runs) == {"web01", "win01"}
+    assert runs["win01"]["status"] == "skipped" and runs["win01"]["error"].startswith("Offline")
+    # Older runs that stored the hostname are shown with the VM's name too.
+    with SessionLocal() as db:
+        db.query(TaskRun).update({TaskRun.vm_name: "DESKTOP-2TFM8TL"})
+        db.commit()
+    runs = runs_by_vm(client, t["id"])
+    assert set(runs) == {"web01", "win01"} and runs["web01"]["hostname"] == "DESKTOP-2TFM8TL"
+
+
 def test_tasks_disabled_without_key(client, monkeypatch):
     monkeypatch.setattr(get_settings(), "task_signing_key_file", "")
     assert client.get("/api/tasks/status").json()["enabled"] is False

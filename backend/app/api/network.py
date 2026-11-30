@@ -108,8 +108,15 @@ def classify(facts: dict, nets) -> tuple[list[dict], list[dict]]:
         fresh = bool(seen and now - seen < DEVICE_FRESH)
         e["device"] = {"mac": d.get("mac"), "last_seen": d.get("last_seen"), "fresh": fresh}
         vm = facts["mac_to_vm"].get((d.get("mac") or "").lower())
-        if fresh and vm is not None and not any(v["id"] == vm.id for v in e["vms"]) and vm.power_state == "poweredOn":
-            e["vms"].append({**_ref(vm), "by_mac": True})  # VMware Tools did not report it; the MAC did
+        if fresh and vm is not None and vm.power_state == "poweredOn" and not any(v["id"] == vm.id for v in e["vms"]):
+            if not vm.ip_addresses:
+                e["vms"].append({**_ref(vm), "by_mac": True})  # no IP from VMware Tools: the MAC tells where it is
+            else:
+                # VMware Tools says where this VM is; an answer elsewhere with its MAC is an old ARP entry or an extra
+                # address. Do not put the VM here, but say so.
+                e["warnings"].append(f"Answered with the MAC address of {vm.name}, which VMware Tools reports on "
+                                     f"{', '.join(vm.ip_addresses[:3])}: an old network entry (the VM moved), or a second "
+                                     "address on that VM")
 
     for e in claims.values():
         live = bool(e["device"] and e["device"]["fresh"])

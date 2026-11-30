@@ -19,7 +19,7 @@ from ..starter_scripts import STARTER_SCRIPTS
 from ..audit import audit
 from ..db import get_db, iso, utcnow
 from ..runtime import runtime
-from ..models import Schedule, Script, Task, TaskRun, User
+from ..models import VM, Schedule, Script, Task, TaskRun, User
 from ..security import require_admin, require_operator, require_viewer
 from ..tasks import (FINISHED, TaskError, cancel_task, create_task, create_update_task, next_fire, preview,
                      summarize, validate_cron)
@@ -76,8 +76,16 @@ def _resolve_content(db: Session, body: TaskIn, user: User) -> tuple[str, str | 
     return body.name or "Ad-hoc script", body.linux_script, body.windows_script, body.timeout_seconds, None
 
 
-def run_out(r: TaskRun, with_output: bool = False) -> dict:
-    d = {"id": r.id, "task_id": r.task_id, "vm_id": r.vm_id, "vm_name": r.vm_name, "os_family": r.os_family,
+def _vm_names(db: Session, runs) -> dict:
+    ids = {r.vm_id for r in runs if r.vm_id}
+    return dict(db.execute(select(VM.id, VM.name).where(VM.id.in_(ids))).all()) if ids else {}
+
+
+def run_out(r: TaskRun, with_output: bool = False, names: dict | None = None) -> dict:
+    # Current VM name (older agent-update runs stored the guest hostname, which cloned VMs share).
+    name = (names or {}).get(r.vm_id) or r.vm_name
+    d = {"id": r.id, "task_id": r.task_id, "vm_id": r.vm_id, "vm_name": name, "os_family": r.os_family,
+         "hostname": r.vm_name if r.vm_name != name else None,
          "status": r.status, "exit_code": r.exit_code, "error": r.error, "cancel_requested": r.cancel_requested,
          "created_at": iso(r.created_at), "sent_at": iso(r.sent_at), "started_at": iso(r.started_at),
          "finished_at": iso(r.finished_at), "output_size": len(r.output or ""), "output_truncated": r.output_truncated,
@@ -169,7 +177,9 @@ def get_task(task_id: int, db: Session = Depends(get_db), user: User = Depends(r
     if task is None:
         raise HTTPException(404, "Task not found")
     runs = list(db.scalars(select(TaskRun).where(TaskRun.task_id == task.id).order_by(TaskRun.vm_name)))
-    return {**task_out(task, runs, user.role in ("admin", "operator")), "runs": [run_out(r) for r in runs]}
+    names = _vm_names(db, runs)
+    out = sorted((run_out(r, names=names) for r in runs), key=lambda r: (r["vm_name"] or "").lower())
+    return {**task_out(task, runs, user.role in ("admin", "operator")), "runs": out}
 
 
 @router.get("/task-runs/{run_id}")
@@ -177,7 +187,7 @@ def get_run(run_id: int, db: Session = Depends(get_db), _: User = Depends(requir
     run = db.get(TaskRun, run_id)
     if run is None:
         raise HTTPException(404, "Run not found")
-    return run_out(run, with_output=True)
+    return run_out(run, with_output=True, names=_vm_names(db, [run]))
 
 
 def _cell(v):
@@ -194,9 +204,10 @@ def task_results_csv(task_id: int, request: Request, db: Session = Depends(get_d
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["vm", "os", "status", "exit_code", "started", "finished", "duration_seconds", "note", "output"])
+    names = _vm_names(db, runs)
     for r in runs:
         dur = int((r.finished_at - r.started_at).total_seconds()) if r.started_at and r.finished_at else None
-        w.writerow([_cell(x) for x in (r.vm_name, r.os_family, r.status, r.exit_code, iso(r.started_at), iso(r.finished_at),
+        w.writerow([_cell(x) for x in (names.get(r.vm_id) or r.vm_name, r.os_family, r.status, r.exit_code, iso(r.started_at), iso(r.finished_at),
                                        dur, r.error, (r.output or "") + ("\n[output truncated]" if r.output_truncated else ""))])
     audit(db, request, user.username, "task_export", target=task.name, task_id=task.id)
     db.commit()

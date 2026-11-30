@@ -142,6 +142,35 @@ def test_only_confirmed_neighbours_count(monkeypatch):
     assert set(found) == {"10.9.0.2"} and found["10.9.0.2"]["via"] == "arp"
 
 
+def test_mac_does_not_move_a_vm_that_vmware_tools_places(client):
+    """A VM whose IP VMware Tools reports is not also shown on another address because its MAC answered there."""
+    from app.models import VM
+    with SessionLocal() as db:
+        web = db.query(VM).filter_by(name="web").one()  # Tools reports 10.0.0.5
+        web.mac_addresses = ["00:50:56:11:22:33"]
+        st = get_state(db, "ip_scan")
+        st["devices"]["10.0.0.60"] = {"mac": "00:50:56:11:22:33", "last_seen": iso(utcnow()), "v": 2}
+        set_state(db, "ip_scan", st)
+        db.commit()
+    (net,) = client.get("/api/network/subnets").json()["subnets"]
+    by_ip = {r["ip"]: r for r in net["ips"]}
+    assert by_ip["10.0.0.60"]["vms"] == [] and by_ip["10.0.0.60"]["state"] == "device"
+    assert "MAC address of web" in by_ip["10.0.0.60"]["warnings"][0] and "10.0.0.5" in by_ip["10.0.0.60"]["warnings"][0]
+    assert [v["name"] for v in by_ip["10.0.0.5"]["vms"]] == ["web"]
+    assert by_ip["10.0.0.30"]["vms"][0]["by_mac"] is True  # no-tools VM: the MAC is the only clue, still used
+
+
+def test_devices_from_the_old_scan_method_are_dropped(monkeypatch):
+    async def fake_sweep(addresses, timeout=1.0):
+        return {"10.9.0.2": {"via": "ping"}}
+    monkeypatch.setattr(netscan, "sweep", fake_sweep)
+    with SessionLocal() as db:
+        set_state(db, "ip_scan", {"devices": {"10.9.0.3": {"mac": "aa", "last_seen": iso(utcnow()), "via": "arp"}}})
+        db.commit()
+        state = netscan.run_scan(db, [ipaddress.ip_network("10.9.0.0/29")])
+        assert set(state["devices"]) == {"10.9.0.2"} and state["devices"]["10.9.0.2"]["v"] == 2
+
+
 def test_reservation_rules(client):
     assert client.post("/api/network/reservations", headers=H, json={"start_ip": "10.0.0.9", "end_ip": "10.0.0.2", "label": "x"}).status_code == 400
     assert client.post("/api/network/reservations", headers=H, json={"start_ip": "nope", "label": "x"}).status_code == 400
