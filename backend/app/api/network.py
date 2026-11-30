@@ -5,6 +5,7 @@ when a template holds it, when an admin reserved it, when a powered-off VM will 
 answered the vCentral server's network scan.
 """
 import ipaddress
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -13,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from ..audit import audit
 from ..config import get_settings
-from ..db import get_db, iso
+from ..db import get_db, iso, utcnow
 from ..models import VM, IPReservation, User
 from ..runtime import runtime
 from ..security import require_admin, require_operator, require_viewer
@@ -25,6 +26,8 @@ router = APIRouter(prefix="/api/network", tags=["network"])
 MAX_RANGE = 4096
 # Display order: the first state that applies is the address's state.
 STATES = ["conflict", "used", "infra", "template", "reserved", "stale", "device"]
+# A device the scan has not heard from for this long no longer holds its address (shown as "probably free").
+DEVICE_FRESH = timedelta(hours=24)
 
 
 def _addr(ip: str):
@@ -53,7 +56,8 @@ def network_facts(db: Session) -> dict:
     scan = get_state(db, "ip_scan")
     reservations = list(db.scalars(select(IPReservation)))
     mac_to_vm = {m.lower(): vm for vm in vms for m in (vm.mac_addresses or [])}
-    return {"vms": vms, "templates": templates, "infra": infra, "scan": scan, "devices": scan.get("devices", {}),
+    from .vms import _off_since
+    return {"vms": vms, "off_since": _off_since(db, vms), "hold_days": runtime()["ip_hold_off_days"], "now": utcnow(), "templates": templates, "infra": infra, "scan": scan, "devices": scan.get("devices", {}),
             "reservations": reservations, "reserved": _reserved_ips(reservations), "mac_to_vm": mac_to_vm}
 
 
@@ -61,21 +65,34 @@ def _ref(vm: VM) -> dict:
     return {"id": vm.id, "name": vm.name, "power_state": vm.power_state, "owner": vm.owner}
 
 
+def _seen(value) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).replace(tzinfo=None) if value else None
+    except ValueError:
+        return None
+
+
 def classify(facts: dict, nets) -> tuple[list[dict], list[dict]]:
     """Per-subnet usage, plus VMs whose IPs are outside every configured subnet."""
     claims: dict[str, dict] = {}
+    now = facts.get("now") or utcnow()
+    hold = facts.get("hold_days") or 0  # 0 = powered-off VMs keep their address for good
+    off_since = facts.get("off_since") or {}
 
     def entry(ip):
-        return claims.setdefault(ip, {"ip": ip, "vms": [], "stale_vms": [], "templates": [], "infra": [],
-                                      "reservation": None, "device": None, "warnings": []})
+        return claims.setdefault(ip, {"ip": ip, "vms": [], "stale_vms": [], "released_vms": [], "templates": [], "infra": [],
+                                      "reservation": None, "device": None, "warnings": [], "notes": []})
 
     for vm in facts["vms"]:
         if vm.power_state == "poweredOn":
             for ip in vm.ip_addresses or []:
                 entry(ip)["vms"].append(_ref(vm))
         else:
+            since = off_since.get(vm.id)
+            ref = {**_ref(vm), "off_since": iso(since), "off_days": (now - since).days if since else None}
+            released = bool(hold and since and now - since >= timedelta(days=hold))
             for ip in vm.last_known_ips or []:
-                entry(ip)["stale_vms"].append(_ref(vm))
+                entry(ip)["released_vms" if released else "stale_vms"].append(ref)
     for t in facts["templates"]:
         for ip in t.get("ips") or []:
             entry(ip)["templates"].append({"name": t["name"], "folder": t.get("folder"), "was_vm_id": t.get("was_vm_id")})
@@ -87,13 +104,15 @@ def classify(facts: dict, nets) -> tuple[list[dict], list[dict]]:
         entry(ip)["reservation"] = {"id": r.id, "label": r.label, "note": r.note}
     for ip, d in facts["devices"].items():
         e = entry(ip)
-        e["device"] = {"mac": d.get("mac"), "last_seen": d.get("last_seen")}
+        seen = _seen(d.get("last_seen"))
+        fresh = bool(seen and now - seen < DEVICE_FRESH)
+        e["device"] = {"mac": d.get("mac"), "last_seen": d.get("last_seen"), "fresh": fresh}
         vm = facts["mac_to_vm"].get((d.get("mac") or "").lower())
-        if vm is not None and not any(v["id"] == vm.id for v in e["vms"]) and vm.power_state == "poweredOn":
+        if fresh and vm is not None and not any(v["id"] == vm.id for v in e["vms"]) and vm.power_state == "poweredOn":
             e["vms"].append({**_ref(vm), "by_mac": True})  # VMware Tools did not report it; the MAC did
 
     for e in claims.values():
-        live = e["device"] is not None
+        live = bool(e["device"] and e["device"]["fresh"])
         if len(e["vms"]) > 1:
             e["state"] = "conflict"
         elif e["vms"]:
@@ -106,8 +125,19 @@ def classify(facts: dict, nets) -> tuple[list[dict], list[dict]]:
             e["state"] = "reserved"
         elif e["stale_vms"]:
             e["state"] = "stale"
-        else:
+        elif live:
             e["state"] = "device"
+        else:
+            # Only old evidence: a device not heard from for a day, or a VM powered off longer than the hold period.
+            e["state"] = "free"
+            for v in e["released_vms"]:
+                e["notes"].append(f"Last IP of {v['name']}, powered off for {v['off_days']} days (longer than the {hold} days "
+                                  "powered-off VMs keep their address). Check it is not configured statically before reusing it")
+            if e["device"]:
+                seen = _seen(e["device"]["last_seen"])
+                ago = f"{(now - seen).days} days ago" if seen and (now - seen).days >= 2 else "yesterday"
+                e["notes"].append(f"A device (MAC {e['device']['mac'] or 'unknown'}) last answered here {ago}, "
+                                  "not in the last 24 hours")
         if e["state"] == "stale" and live:
             e["warnings"].append("Something answers on this address while its VM is powered off: another device may "
                                  "have taken it, and the VM will clash when it starts")
@@ -124,21 +154,26 @@ def classify(facts: dict, nets) -> tuple[list[dict], list[dict]]:
                       key=lambda e: ipaddress.ip_address(e["ip"]))
         usable = net.num_addresses - 2 if net.version == 4 and net.prefixlen < 31 else net.num_addresses
         counts = {s: sum(1 for r in rows if r["state"] == s) for s in STATES}
-        taken = len(rows)
+        special = {net.network_address, net.broadcast_address} if net.version == 4 and net.prefixlen < 31 else set()
+        # Taken = usable addresses something still claims (network / broadcast address and "probably free" do not count).
+        taken = sum(1 for r in rows if r["state"] != "free" and ipaddress.ip_address(r["ip"]) not in special)
+        probably_free = sum(1 for r in rows if r["state"] == "free")
         next_free = []
         if net.version == 4 and net.num_addresses <= 65536:
             claimed = {r["ip"] for r in rows}
-            for a in net.hosts():
+            for a in net.hosts():  # never-claimed addresses first; "probably free" ones only if there are none
                 if str(a) not in claimed:
                     next_free.append(str(a))
                     if len(next_free) >= 10:
                         break
+            if not next_free:
+                next_free = [r["ip"] for r in rows if r["state"] == "free"][:10]
         subnets.append({
             "cidr": str(net), "first": str(net.network_address), "prefixlen": net.prefixlen, "version": net.version,
-            "usable": usable, "taken": taken, "free": max(0, usable - taken),
+            "usable": usable, "taken": taken, "free": max(0, usable - taken), "probably_free": probably_free,
             "used": counts["used"] + counts["conflict"], "conflicts": counts["conflict"], "counts": counts,
             "warnings": sum(1 for r in rows if r["warnings"]),
-            "used_pct": round(taken / usable * 100, 1) if usable else 0,
+            "used_pct": round(taken / usable * 100, 1) if usable else 0, "hold_days": hold,
             "next_free": next_free, "ips": rows,
         })
 

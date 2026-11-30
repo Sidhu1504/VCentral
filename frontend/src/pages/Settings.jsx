@@ -28,6 +28,18 @@ const FIELDS = [
     format: (m) => (m === 0 ? 'Off' : m >= 60 ? '1 h' : `${m} min`),
   },
   {
+    key: 'ip_hold_off_days',
+    label: 'Powered-off VMs keep their IP for',
+    help: 'On the IP & subnets page, a powered-off VM keeps its last address so it does not clash when started again. After this many days off, the address is shown as free (with a note naming the VM). Check that VM does not use a static IP before reusing it.',
+    format: (d) => (d === 0 ? 'As long as the VM exists' : `${d} days`),
+  },
+  {
+    key: 'agent_auto_update',
+    label: 'Agent updates',
+    help: 'Automatic: outdated agents that are online update themselves to the version this vCentral carries, 20 at a time, every few minutes. A failed update is retried up to 3 times; offline agents update when they come back. Manual: use Update outdated agents on the Agents page.',
+    format: (v) => (v ? 'Automatic' : 'Manual'),
+  },
+  {
     key: 'approval_required',
     label: 'Approval for patching and software installs',
     help: 'When on, "Install updates" and software deployments wait on the Approvals page until an admin approves them. Ad-hoc scripts and library scripts are not affected.',

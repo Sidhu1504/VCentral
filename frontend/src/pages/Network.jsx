@@ -18,7 +18,8 @@ const STATE = {
   template: { label: 'Template', color: '#06b6d4', tag: 'cyan', tip: 'The IP a VM template had. VMs deployed from it may start with this address, so it is kept taken.' },
   reserved: { label: 'Reserved', color: '#64748b', tag: 'default', tip: 'Reserved by hand in vCentral (printer, firewall, DHCP pool, promised to a new VM…). Never shown as free.' },
   stale: { label: 'Powered-off VM', color: STATUS.warning, tag: 'warning', tip: 'Last IP of a VM that is now powered off. Kept taken so the VM does not clash when it starts again.' },
-  device: { label: 'Other device', color: '#ec835a', tag: 'orange', tip: 'Not a VM, but something answered the network scan here (laptop, appliance, physical server…). Reserve it to label it.' },
+  device: { label: 'Other device', color: '#ec835a', tag: 'orange', tip: 'Not a VM, but something answered the network scan here in the last 24 hours (laptop, appliance, physical server…). Reserve it to label it.' },
+  free: { label: 'Probably free', color: 'transparent', tag: 'success', tip: 'Counted as free. Only old evidence: a device that has not answered for over 24 hours, or a VM powered off longer than the period set in Settings. Hover for details.' },
 }
 
 function ipToInt(ip) {
@@ -34,7 +35,8 @@ function holder(r) {
   if (r.infra.length) return r.infra.join('; ')
   if (r.templates.length) return r.templates.map((t) => `template ${t.name}`).join(', ')
   if (r.reservation) return `Reserved: ${r.reservation.label}`
-  if (r.stale_vms.length) return `${r.stale_vms.map((v) => v.name).join(', ')} (powered off)`
+  if (r.stale_vms.length) return r.stale_vms.map((v) => `${v.name} (powered off${v.off_days != null ? ` ${v.off_days} days` : ''})`).join(', ')
+  if (r.state === 'free') return r.notes.join(' ')
   if (r.device) return `Unknown device${r.device.mac ? ` ${r.device.mac}` : ''}`
   return ''
 }
@@ -60,7 +62,9 @@ function SubnetGrid({ subnet }) {
           style = { background: viz.axis }
           tip = `${ip}: ${i === 0 ? 'network' : 'broadcast'} address`
         } else if (row) {
-          style = { background: row.state === 'used' ? viz.series[0] : STATE[row.state].color }
+          style = row.state === 'free'
+            ? { background: 'transparent', border: `1px dashed ${STATUS.good}` }
+            : { background: row.state === 'used' ? viz.series[0] : STATE[row.state].color }
           tip = `${ip}: ${STATE[row.state].label}: ${holder(row)}${row.warnings.length ? ` ⚠ ${row.warnings[0]}` : ''}`
         }
         const target = row && (row.vms[0] || row.stale_vms[0])
@@ -87,7 +91,7 @@ function Legend() {
   return (
     <Space wrap size={14}>
       {item(viz.series[0], 'VM')}
-      {Object.entries(STATE).filter(([k]) => k !== 'used').map(([k, s]) => <Tooltip key={k} title={s.tip}>{item(s.color, s.label)}</Tooltip>)}
+      {Object.entries(STATE).filter(([k]) => k !== 'used').map(([k, s]) => <Tooltip key={k} title={s.tip}>{item(s.color, s.label, k === 'free' ? `1px dashed ${STATUS.good}` : undefined)}</Tooltip>)}
       <Tooltip title="Nothing claims this address: no VM, template, infrastructure, reservation or device answering the scan.">{item('transparent', 'Free', `1px solid ${viz.grid}`)}</Tooltip>
       <Tooltip title="Something looks wrong with this address, e.g. a VM uses a reserved or infrastructure IP. See the Warnings column.">{item('transparent', 'Has a warning', `2px solid ${STATUS.critical}`)}</Tooltip>
     </Space>
@@ -172,8 +176,9 @@ export default function Network() {
         )} />
       <NetworksModal open={editingNets} onClose={() => setEditingNets(false)} onSaved={load} />
       <Typography.Paragraph type="secondary">
-        An address is shown as free only when nothing claims it: no VM (running or powered off), no template, no
-        gateway, DNS server, ESXi host or vCenter, no reservation, and nothing answered the network scan.{' '}
+        An address is shown as free only when nothing claims it: no VM (running, or powered off within the period set in
+        Settings), no template, no gateway, DNS server, ESXi host or vCenter, no reservation, and nothing answered the
+        network scan in the last 24 hours.{' '}
         {scan.interval_minutes
           ? (scan.finished_at
             ? <>Last network scan {fmtAgo(scan.finished_at)}: {scan.answered} of {scan.scanned} addresses answered ({scan.method === 'ping' ? 'ping' : 'TCP probes'} and ARP), every {scan.interval_minutes} min.</>
@@ -196,7 +201,7 @@ export default function Network() {
           )}>
           <Row gutter={[16, 8]}>
             <Col xs={12} sm={8} lg={3}><Statistic title={<HelpLabel tip="Addresses in the subnet, without the network and broadcast addresses">Usable</HelpLabel>} value={s.usable} /></Col>
-            <Col xs={12} sm={8} lg={3}><Statistic title={<HelpLabel tip="Usable addresses nothing claims. Safe to give to a new VM.">Free</HelpLabel>} value={s.free} valueStyle={{ color: STATUS.good }} /></Col>
+            <Col xs={12} sm={8} lg={3}><Statistic title={<HelpLabel tip={`Usable addresses nothing claims now${s.probably_free ? `, including ${s.probably_free} "probably free" (old evidence only; shown with a dashed outline)` : ''}. Safe to give to a new VM.`}>Free</HelpLabel>} value={s.free} valueStyle={{ color: STATUS.good }} /></Col>
             <Col xs={12} sm={8} lg={3}><Statistic title={<HelpLabel tip={STATE.used.tip + ' Conflicts are included.'}>VMs</HelpLabel>} value={s.used} /></Col>
             <Col xs={12} sm={8} lg={3}><Statistic title={<HelpLabel tip={STATE.infra.tip}>Infrastructure</HelpLabel>} value={s.counts.infra} /></Col>
             <Col xs={12} sm={8} lg={3}><Statistic title={<HelpLabel tip={STATE.template.tip}>Templates</HelpLabel>} value={s.counts.template} /></Col>
@@ -231,11 +236,14 @@ export default function Network() {
               {
                 title: 'Who / what', key: 'who',
                 render: (_, r) => (r.vms.length ? vmLinks(r.vms) : r.stale_vms.length && !r.infra.length && !r.templates.length && !r.reservation
-                  ? <>{vmLinks(r.stale_vms)} <Typography.Text type="secondary">(powered off)</Typography.Text></> : holder(r)),
+                  ? <>{vmLinks(r.stale_vms)} <Typography.Text type="secondary">(powered off{r.stale_vms[0].off_days != null ? ` for ${r.stale_vms[0].off_days} days` : ''})</Typography.Text></>
+                  : r.state === 'free' ? <Typography.Text type="secondary">{holder(r)}</Typography.Text> : holder(r)),
               },
               {
                 title: <HelpLabel tip="Whether the vCentral server's network scan (ping, TCP probes and ARP) got an answer from this address, and when.">Answers on network</HelpLabel>, dataIndex: 'device', width: 190,
-                render: (d) => (d ? <Tooltip title={d.mac ? `MAC ${d.mac}` : null}>{d.last_seen ? `yes, ${fmtAgo(d.last_seen)}` : 'yes'}</Tooltip> : <Typography.Text type="secondary">—</Typography.Text>),
+                render: (d) => (!d ? <Typography.Text type="secondary">—</Typography.Text>
+                  : d.fresh ? <Tooltip title={d.mac ? `MAC ${d.mac}` : null}>{d.last_seen ? `yes, ${fmtAgo(d.last_seen)}` : 'yes'}</Tooltip>
+                    : <Tooltip title={`Not answering now${d.mac ? `; MAC was ${d.mac}` : ''}`}><Typography.Text type="secondary">not now (last {fmtAgo(d.last_seen)})</Typography.Text></Tooltip>),
               },
               {
                 title: 'Warnings', dataIndex: 'warnings', width: 300,

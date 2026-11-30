@@ -72,6 +72,8 @@ class SettingsIn(BaseModel):
     ip_scan_interval_minutes: int | None = None
     approval_required: bool | None = None
     approval_self_allowed: bool | None = None
+    ip_hold_off_days: int | None = None
+    agent_auto_update: bool | None = None
     onboarding: PolicyIn | None = None
     signup: SignupPolicyIn | None = None
 

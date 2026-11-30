@@ -2,14 +2,16 @@
 
 From the vCentral server: one ICMP echo per address (unprivileged "ping" socket, no root needed), falling back to
 TCP connection attempts when ICMP sockets are not allowed; then the kernel's ARP table, which also lists devices on
-the same subnet that block ping. Results are merged with earlier scans so a device that was briefly off is still
+the same subnet that block ping (only entries the kernel has just confirmed). Results are merged with earlier scans so a device that was briefly off is still
 shown, with when it was last seen.
 """
 import asyncio
 import ipaddress
+import json
 import logging
 import socket
 import struct
+import subprocess
 import time
 from datetime import timedelta
 
@@ -81,8 +83,30 @@ async def _tcp(ip: str, timeout: float) -> bool:
     return any(results)
 
 
+LIVE_STATES = {"REACHABLE", "PERMANENT"}
+SETTLE_SECONDS = 8  # let the kernel finish (re)confirming neighbours after the sweep (delay 5 s + probes)
+
+
+def read_neighbours() -> dict[str, str] | None:
+    """IP -> MAC for neighbours the kernel has just confirmed (REACHABLE), via `ip neigh`. None if unavailable.
+
+    /proc/net/arp cannot be trusted for this: it also lists STALE / DELAY / PROBE entries with their old MAC, and
+    Linux keeps those for a long time when there are few neighbours, so a device that left days ago looked alive."""
+    try:
+        out = subprocess.run(["ip", "-j", "-4", "neigh", "show"], capture_output=True, text=True, timeout=10, check=True).stdout
+        rows = json.loads(out or "[]")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    found = {}
+    for r in rows:
+        states = set(r.get("state") or [])
+        if r.get("dst") and r.get("lladdr") and states & LIVE_STATES:
+            found[r["dst"]] = r["lladdr"].lower()
+    return found
+
+
 def read_arp(path: str = ARP_FILE) -> dict[str, str]:
-    """IP -> MAC for complete entries in the kernel's neighbour table."""
+    """IP -> MAC for complete entries in /proc/net/arp (fallback only: includes stale entries)."""
     out = {}
     try:
         with open(path) as f:
@@ -96,7 +120,7 @@ def read_arp(path: str = ARP_FILE) -> dict[str, str]:
     return out
 
 
-async def sweep(addresses: list[str], timeout: float = TIMEOUT) -> dict[str, dict]:
+async def sweep(addresses: list[str], timeout: float = TIMEOUT, settle: float = SETTLE_SECONDS) -> dict[str, dict]:
     use_icmp = icmp_allowed()
     probe = _ping if use_icmp else _tcp
     sem = asyncio.Semaphore(CONCURRENCY)
@@ -107,7 +131,16 @@ async def sweep(addresses: list[str], timeout: float = TIMEOUT) -> dict[str, dic
 
     found = {ip: {"via": "ping" if use_icmp else "tcp"} for ip, alive in await asyncio.gather(*(check(a) for a in addresses)) if alive}
     wanted = set(addresses)
-    for ip, mac in read_arp().items():
+    if settle:
+        await asyncio.sleep(settle)
+    neighbours = read_neighbours()
+    if neighbours is None:
+        # No iproute2: only use /proc/net/arp for MAC addresses of hosts that answered, never as proof of life.
+        for ip, mac in read_arp().items():
+            if ip in found:
+                found[ip]["mac"] = mac
+        return found
+    for ip, mac in neighbours.items():
         if ip in wanted:
             found.setdefault(ip, {"via": "arp"})["mac"] = mac
     return found

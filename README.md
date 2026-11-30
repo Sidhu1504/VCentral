@@ -91,11 +91,14 @@ The **IP & subnets** page shows an address as free only when nothing claims it:
 | **Infrastructure** | From vCenter: the default gateways and DNS servers your VMs use (their own routing tables), each ESXi host's management IP, gateway and DNS servers, and the vCenter Server's IP |
 | **Template** | IPs a template has, and the IPs a VM had before it was converted to a template |
 | **Reserved** | Set on this page (one address or a range, e.g. a DHCP pool or a printer). Admins and operators |
-| **Powered-off VM** | The last IP of a VM that is off: it takes the address back when it starts |
-| **Other device** | It answered the network scan but is not a VM (printers, firewalls, laptops...). Its MAC address is shown |
+| **Powered-off VM** | The last IP of a VM that is off: it takes the address back when it starts. Kept as long as the VM exists, or for the period set in *Settings → Powered-off VMs keep their IP for* (30–180 days) |
+| **Other device** | It answered the network scan in the last 24 hours but is not a VM (printers, firewalls, laptops...). Its MAC address is shown |
+
+Addresses with only old evidence (a device silent for over 24 hours, a VM off longer than the hold period) are
+counted as free and shown as **probably free** with the reason.
 
 **The network scan:**
-- **What it does:** every 15 minutes (Settings → *Network scan*, or Off), the vCentral server pings every address in `VCENTRAL_SUBNETS` and reads its own ARP table. ARP also catches devices on the same subnet that block ping.
+- **What it does:** every 15 minutes (Settings → *Network scan*, or Off), the vCentral server pings every address in the managed networks, waits a few seconds, and reads the neighbours the kernel has just confirmed (`ip neigh`, state REACHABLE). That also catches devices on the same subnet that block ping, without trusting stale ARP entries left by devices that are gone.
 - **Ping:** the installer allows ping for the `vcentral` group only (`/etc/sysctl.d/60-vcentral-ping.conf`), because unprivileged ping is often switched off on Ubuntu. Without it, the scan uses TCP connection attempts to common ports instead.
 - **Memory:** devices that stop answering are kept for 7 days and shown with when they were last seen.
 - **Warnings:** conflicts and suspicious overlaps are highlighted, for example something answering on a powered-off VM's IP, or a VM using a reserved or template address.
@@ -355,7 +358,7 @@ On a VM's page, admins and operators click **Connect (SSH / RDP)**, pick the VM'
 | **Tasks** | History of every task, its progress and the output of each VM |
 | **Script library** | Saved scripts (Linux and/or Windows version, timeout). Run one from here or from a VM's page |
 | **Schedules** | Run a library script on a cron schedule (in UTC) on VMs chosen by a filter, re-evaluated at every run |
-| **Agents → Update outdated agents** | Agents download the new version from vCentral, check its SHA-256, replace themselves and restart |
+| **Automatic agent updates** | Outdated online agents update themselves (20 per round, every 2 minutes; up to 3 attempts per version). They download the new version from vCentral, check its SHA-256, replace themselves and restart. Settings → *Agent updates* switches to manual (Agents → Update all now) |
 
 **Working with scripts:**
 - **Upload from your computer.** Every script box has *upload a file* and accepts drag-and-drop; **Script library → Upload script** creates a script from a file.
@@ -533,6 +536,8 @@ All settings are environment variables in `.env`. See [.env.example](.env.exampl
 | `VCENTRAL_APPLIANCE_USER` / `VCENTRAL_APPLIANCE_PASSWORD` | (vCenter account) | SSO account for starting/stopping vCenter services on the Infrastructure page |
 | `VCENTRAL_SUBNETS` | – | CIDRs shown on the IP page and scanned, comma-separated |
 | `VCENTRAL_IP_SCAN_INTERVAL_MINUTES` | `15` | Starting value for the network scan (Settings page; 0 = off) |
+| `VCENTRAL_IP_HOLD_OFF_DAYS` | `0` | Starting value: days a powered-off VM keeps its IP (0 = as long as it exists) |
+| `VCENTRAL_AGENT_AUTO_UPDATE` | `true` | Starting value: agents update themselves automatically |
 | `VCENTRAL_OWNER_ATTRIBUTE` | `Owner` | vCenter custom attribute that holds the owner |
 | `VCENTRAL_OWNER_IGNORE_USERS` | `administrator@vsphere.local` | Shared accounts never suggested as owners, comma-separated |
 | `VCENTRAL_SIGNUP_ENABLED` / `_REQUIRES_APPROVAL` | `true` / `true` | Starting values for sign-up (Settings page) |

@@ -188,8 +188,8 @@ function AgentsTab({ info }) {
                 message.error(e.message)
               }
             }}>
-            <Tooltip title="Starts one task that updates every outdated agent that can update itself. Agents keep their identity, settings and history.">
-              <Button>Update outdated agents</Button>
+            <Tooltip title={agents.some((a) => a.auto_update) ? 'Agents already update themselves automatically (Settings → Agent updates). Use this to update every outdated agent right now.' : 'Starts one task that updates every outdated agent that can update itself. Agents keep their identity, settings and history.'}>
+              <Button>{agents.some((a) => a.auto_update) ? 'Update all now' : 'Update outdated agents'}</Button>
             </Tooltip>
           </Popconfirm>
         )}
@@ -224,8 +224,24 @@ function AgentsTab({ info }) {
           },
           { title: 'OS', dataIndex: 'os_name', width: 190, ellipsis: true, render: (v, a) => <Space size={6}><OsIcon family={a.os_family} />{v}</Space> },
           {
-            title: 'Version', dataIndex: 'agent_version', width: 100,
-            render: (v, a) => <Space size={4}>{v}{a.outdated && <Tooltip title={a.can_self_update ? 'A newer agent is available' : 'A newer agent is available. This version cannot update itself: use Update to get the command'}><Tag color="gold">old</Tag></Tooltip>}</Space>,
+            title: 'Version', dataIndex: 'agent_version', width: 150,
+            render: (v, a) => {
+              const au = a.auto_update
+              const AUTO = {
+                due: { color: 'processing', label: 'updating soon', tip: 'Updates itself automatically within a few minutes.' },
+                updating: { color: 'processing', label: 'updating', tip: 'The automatic update is running.' },
+                waiting: { color: 'warning', label: 'will retry', tip: au?.reason },
+                offline: { color: 'default', label: 'updates when online', tip: au?.reason },
+                gave_up: { color: 'error', label: 'update by hand', tip: au?.reason },
+              }[au?.state]
+              return (
+                <Space size={4} wrap>
+                  {v}
+                  {a.outdated && !AUTO && <Tooltip title={a.can_self_update ? 'A newer agent is available' : 'A newer agent is available. This version cannot update itself: use Update to get the command'}><Tag color="gold">old</Tag></Tooltip>}
+                  {AUTO && <Tooltip title={AUTO.tip}><Tag color={AUTO.color}>{AUTO.label}</Tag></Tooltip>}
+                </Space>
+              )
+            },
           },
           {
             title: <HelpLabel tip="When the agent last sent metrics. Hover a value for the exact time and the address it came from.">Last report</HelpLabel>, dataIndex: 'last_seen_at', width: 130,

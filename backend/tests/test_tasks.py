@@ -247,3 +247,59 @@ def test_rows_written_to_the_database_are_never_signed(client):
         db.commit()
     (p,) = verify(report(client, "web01"))
     assert p["script"] == "uname -a"
+
+
+def test_automatic_agent_updates(client):
+    from app.runtime import save_runtime
+    from app.tasks import AUTO_UPDATE_BY, auto_update_agents
+
+    def fail_last(minutes_ago, error="download failed"):
+        with SessionLocal() as db:
+            run = db.query(TaskRun).join(Task).filter(Task.kind == "update").order_by(TaskRun.id.desc()).first()
+            run.status, run.error = "failed", error
+            run.finished_at = utcnow() - timedelta(minutes=minutes_ago)
+            db.commit()
+
+    def auto_state():
+        return {a["hostname"]: a.get("auto_update") for a in client.get("/api/agents").json()}
+
+    with SessionLocal() as db:
+        task = auto_update_agents(db)
+        assert task.name == "Automatic agent update to 0.2.0" and task.created_by == AUTO_UPDATE_BY
+        runs = {r.vm_name: r for r in db.query(TaskRun).filter_by(task_id=task.id)}
+        assert set(runs) == {"web01"} and runs["web01"].signed  # win01 cannot update itself, so it is not sent
+        assert auto_update_agents(db) is None  # already updating: no second task
+    states = auto_state()
+    assert states["web01"]["state"] == "updating" and states["win01"]["state"] == "gave_up"
+
+    fail_last(5)
+    with SessionLocal() as db:
+        assert auto_update_agents(db) is None  # waits an hour after a failure
+    assert auto_state()["web01"]["state"] == "waiting"
+    fail_last(120)
+    for _ in range(2):  # retried until three attempts have failed
+        with SessionLocal() as db:
+            assert auto_update_agents(db) is not None
+        fail_last(120)
+    with SessionLocal() as db:
+        assert auto_update_agents(db) is None
+    assert auto_state()["web01"]["state"] == "gave_up" and "failed 3 times" in auto_state()["web01"]["reason"]
+
+    # Switched off in Settings: nothing is sent, and the Agents page shows the normal "old" tag again.
+    with SessionLocal() as db:
+        db.query(TaskRun).delete()
+        save_runtime(db, {"agent_auto_update": False})
+        db.commit()
+        assert auto_update_agents(db) is None
+    assert auto_state()["web01"] is None
+
+
+def test_automatic_update_stops_when_tasks_are_disabled_on_the_agent(client):
+    from app.tasks import auto_update_agents
+    with SessionLocal() as db:
+        auto_update_agents(db)
+        run = db.query(TaskRun).first()
+        run.status, run.finished_at = "failed", utcnow() - timedelta(hours=5)
+        run.error = "Tasks are disabled on this agent (installed with --disable-tasks)"
+        db.commit()
+        assert auto_update_agents(db) is None

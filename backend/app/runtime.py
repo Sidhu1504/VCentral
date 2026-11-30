@@ -21,6 +21,10 @@ CHOICES = {
     "approval_required": [True, False],
     # Whether the admin who requested a patch / install may approve it (off = a second admin must approve).
     "approval_self_allowed": [False, True],
+    # Days a powered-off VM keeps its last IP on the IP & subnets page (0 = as long as it exists).
+    "ip_hold_off_days": [0, 30, 60, 90, 180],
+    # Outdated agents update themselves to the version this server carries, without anyone clicking Update.
+    "agent_auto_update": [True, False],
 }
 
 _lock = threading.Lock()

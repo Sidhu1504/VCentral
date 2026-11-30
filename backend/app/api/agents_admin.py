@@ -83,12 +83,24 @@ def list_agents(state: str | None = Query(None, pattern="^(online|offline|revoke
         agents = [a for a in agents if agent_state(a) == state]
     ids = {a.vm_id for a in agents if a.vm_id}
     vms = {v.id: v for v in db.scalars(select(VM).where(VM.id.in_(ids)))} if ids else {}
+    from ..runtime import runtime
+    from ..tasks import auto_update_status
+    auto, latest = runtime().get("agent_auto_update"), latest_agent_version()
     out = []
     for a in agents:
         v = vms.get(a.vm_id)
-        out.append({**agent_summary(a, v.name if v else None),
-                    # For Wake up on offline agents: a powered-on VM whose agent went quiet is usually asleep.
-                    "vm_power": v.power_state if v else None, "vm_tools": tools_state(v) if v else None})
+        row = {**agent_summary(a, v.name if v else None),
+               # For Wake up on offline agents: a powered-on VM whose agent went quiet is usually asleep.
+               "vm_power": v.power_state if v else None, "vm_tools": tools_state(v) if v else None}
+        if auto and row["outdated"] and a.status == "active":
+            if not a.platform:
+                row["auto_update"] = {"state": "gave_up", "reason": "Installed before agent 0.4.0, which cannot update itself: reinstall it once"}
+            else:
+                st, reason = auto_update_status(db, a, latest)
+                if st == "due" and agent_state(a) != "online":
+                    st, reason = "offline", "Updates itself automatically when it is back online"
+                row["auto_update"] = {"state": st, "reason": reason}
+        out.append(row)
     return out
 
 

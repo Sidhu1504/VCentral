@@ -174,6 +174,56 @@ def create_update_task(db: Session, *, created_by: str, agent_ids: list[int] | N
     return task
 
 
+AUTO_UPDATE_BY = "vcentral (automatic)"
+AUTO_UPDATE_BATCH = 20  # agents per round, so 300 VMs do not all download the new agent at the same moment
+AUTO_UPDATE_RETRY = timedelta(hours=1)
+AUTO_UPDATE_MAX_FAILURES = 3
+FAILED = ("failed", "timeout", "lost", "expired")
+
+
+def auto_update_status(db: Session, agent: Agent, latest: str) -> tuple[str, str | None]:
+    """("due" | "waiting" | "updating" | "gave_up", reason) for an outdated agent under automatic updates."""
+    runs = list(db.execute(select(TaskRun.status, TaskRun.error, TaskRun.finished_at).join(Task, Task.id == TaskRun.task_id)
+                           .where(TaskRun.agent_id == agent.id, Task.kind == "update", Task.name.like(f"%{latest}"))
+                           .order_by(TaskRun.id.desc())).all())
+    if any(r.status in ACTIVE for r in runs):
+        return "updating", None
+    failures = [r for r in runs if r.status in FAILED]
+    if failures and "disable" in (failures[0].error or "").lower():
+        return "gave_up", "Tasks are disabled on this agent (installed with --disable-tasks): update it by hand"
+    if len(failures) >= AUTO_UPDATE_MAX_FAILURES:
+        return "gave_up", (f"Automatic update to {latest} failed {len(failures)} times "
+                           f"(last: {failures[0].error or failures[0].status}): use Update on this agent")
+    if failures and failures[0].finished_at and failures[0].finished_at > utcnow() - AUTO_UPDATE_RETRY:
+        return "waiting", f"Last attempt failed ({failures[0].error or failures[0].status}); trying again within the hour"
+    return "due", None
+
+
+def auto_update_agents(db: Session) -> Task | None:
+    """Worker: send the new agent build to outdated online agents, a batch at a time (Settings: automatic updates)."""
+    from .runtime import runtime
+    if not runtime().get("agent_auto_update"):
+        return None
+    m = manifest()
+    latest, files = m.get("version"), m.get("files") or {}
+    if not latest or not files:
+        return None
+    due = []
+    for a in db.scalars(select(Agent).where(Agent.status == "active").order_by(Agent.id)):
+        if not is_outdated(a.agent_version, latest) or a.platform not in files or not is_online(a):
+            continue  # offline agents are picked up when they come back
+        if auto_update_status(db, a, latest)[0] == "due":
+            due.append(a.id)
+            if len(due) >= AUTO_UPDATE_BATCH:
+                break
+    if not due:
+        return None
+    task = create_update_task(db, created_by=AUTO_UPDATE_BY, agent_ids=due)
+    task.name = f"Automatic agent update to {latest}"
+    db.commit()
+    return task
+
+
 # -- agent side ----------------------------------------------------------------------------------------
 
 def seal_runs(db: Session, task: Task) -> None:

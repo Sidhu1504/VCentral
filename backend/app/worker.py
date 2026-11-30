@@ -18,7 +18,7 @@ from .owners import suggest_owners
 from .health import evaluate_health
 from .netscan import run_scan
 from .onboarding import run_digest, update_unmanaged
-from .tasks import expire_runs, run_due_schedules
+from .tasks import auto_update_agents, expire_runs, run_due_schedules
 from .runtime import runtime
 from .state import get_state, set_state
 from .sync import prune, record_sync_failure, rollup_hourly, run_sync
@@ -125,6 +125,17 @@ def tasks_job() -> None:
         log.exception("Task housekeeping failed")
 
 
+def agent_update_job() -> None:
+    """Every 2 minutes: outdated online agents update themselves (Settings → automatic agent updates)."""
+    try:
+        with SessionLocal() as db:
+            task = auto_update_agents(db)
+            if task is not None:
+                log.info("Automatic agent update: task %s for %d agent(s)", task.id, len(task.targets.get("agent_ids") or []))
+    except Exception:
+        log.exception("Automatic agent update failed")
+
+
 def ip_scan_job() -> None:
     """Every minute: sweep the subnets when the interval set on the Settings page has passed."""
     minutes = runtime()["ip_scan_interval_minutes"]
@@ -193,6 +204,7 @@ def main() -> None:
     scheduler.add_job(tasks_job, "cron", second=5, id="tasks")  # every minute
     scheduler.add_job(owners_job, "interval", hours=1, id="owners",
                       next_run_time=datetime.now().astimezone() + timedelta(seconds=90))
+    scheduler.add_job(agent_update_job, "interval", minutes=2, id="agent_update", max_instances=1, coalesce=True)
     scheduler.add_job(rollup_job, "cron", minute=5, id="rollup")
     scheduler.add_job(ip_scan_job, "cron", second=40, id="ip_scan", max_instances=1, coalesce=True)
     scheduler.add_job(prune_job, "cron", hour=3, minute=30, id="prune")

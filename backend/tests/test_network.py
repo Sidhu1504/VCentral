@@ -1,12 +1,13 @@
 """IP & subnets: an address is free only when nothing claims it."""
 import ipaddress
+from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app import netscan
 from app.config import get_settings
-from app.db import SessionLocal
+from app.db import SessionLocal, iso, utcnow
 from app.main import app, bootstrap_admin
 from app.models import VMHistory
 from app.state import get_state, set_state
@@ -54,11 +55,14 @@ def client():
                       {"ip": "10.0.0.254", "kind": "esxi", "label": "ESXi host esx01 (vmk0)"}]
         run_sync(db, fake, get_settings())
         assert golden["name"] == "golden"
-        set_state(db, "ip_scan", {"finished_at": "2026-11-17T00:00:00Z", "scanned": 254, "answered": 4, "method": "ping",
-                                  "devices": {"10.0.0.1": {"mac": "aa:aa:aa:aa:aa:01", "last_seen": "2026-11-17T00:00:00Z"},
-                                              "10.0.0.9": {"mac": "aa:aa:aa:aa:aa:09", "last_seen": "2026-11-17T00:00:00Z"},
-                                              "10.0.0.50": {"mac": "aa:aa:aa:aa:aa:50", "last_seen": "2026-11-17T00:00:00Z"},
-                                              "10.0.0.30": {"mac": "00:50:56:AA:BB:CC", "last_seen": "2026-11-17T00:00:00Z"}}})
+        now, old = iso(utcnow()), iso(utcnow() - timedelta(days=2))
+        set_state(db, "ip_scan", {"finished_at": now, "scanned": 254, "answered": 4, "method": "ping",
+                                  "devices": {"10.0.0.1": {"mac": "aa:aa:aa:aa:aa:01", "last_seen": now},
+                                              "10.0.0.9": {"mac": "aa:aa:aa:aa:aa:09", "last_seen": now},
+                                              "10.0.0.50": {"mac": "aa:aa:aa:aa:aa:50", "last_seen": now},
+                                              "10.0.0.30": {"mac": "00:50:56:AA:BB:CC", "last_seen": now},
+                                              # Answered two days ago, not since: no longer holds the address.
+                                              "10.0.0.2": {"mac": "aa:aa:aa:aa:aa:02", "last_seen": old}}})
         db.commit()
     with TestClient(app) as c:
         ready_admin(c)
@@ -87,10 +91,55 @@ def test_every_claim_counts(client):
     taken = {"10.0.0.1", "10.0.0.254", "10.0.0.5", "10.0.0.6", "10.0.0.9", "10.0.0.30", "10.0.0.40", "10.0.0.41",
              "10.0.0.50", "10.0.0.100", "10.0.0.101", "10.0.0.102"}
     assert net["taken"] == len(taken) and net["free"] == 254 - len(taken)
-    assert net["next_free"][:4] == ["10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.7"]
+    assert by_ip["10.0.0.2"]["state"] == "free" and "24 hours" in by_ip["10.0.0.2"]["notes"][0]
+    assert net["probably_free"] == 1
+    assert net["next_free"][:3] == ["10.0.0.3", "10.0.0.4", "10.0.0.7"]  # never-claimed addresses first
     assert not taken & set(net["next_free"])
     with SessionLocal() as db:
         assert any("converted to a template" in h.message for h in db.query(VMHistory))
+
+
+def test_powered_off_vms_release_their_ip_after_the_hold_period(client):
+    from app.models import VM
+    from app.runtime import save_runtime
+    with SessionLocal() as db:
+        off = db.query(VM).filter_by(name="off").one()
+        for h in db.query(VMHistory).filter_by(vm_id=off.id, kind="powered_off"):
+            h.ts = utcnow() - timedelta(days=45)
+        save_runtime(db, {"ip_hold_off_days": 30})
+        st = get_state(db, "ip_scan")
+        del st["devices"]["10.0.0.9"]  # nothing answers there any more
+        set_state(db, "ip_scan", st)
+        db.commit()
+    (net,) = client.get("/api/network/subnets").json()["subnets"]
+    row = {r["ip"]: r for r in net["ips"]}["10.0.0.9"]
+    assert row["state"] == "free" and "powered off for 45 days" in row["notes"][0] and row["released_vms"][0]["name"] == "off"
+    with SessionLocal() as db:
+        save_runtime(db, {"ip_hold_off_days": 0})  # default: kept as long as the VM exists
+        db.commit()
+    (net,) = client.get("/api/network/subnets").json()["subnets"]
+    assert {r["ip"]: r for r in net["ips"]}["10.0.0.9"]["state"] == "stale"
+
+
+def test_only_confirmed_neighbours_count(monkeypatch):
+    """Stale ARP entries (a device that left) must not make an address look used."""
+    import json
+    import subprocess
+
+    rows = [{"dst": "10.9.0.2", "lladdr": "aa:00:00:00:00:02", "state": ["REACHABLE"]},
+            {"dst": "10.9.0.3", "lladdr": "aa:00:00:00:00:03", "state": ["STALE"]},
+            {"dst": "10.9.0.4", "lladdr": "aa:00:00:00:00:04", "state": ["DELAY"]},
+            {"dst": "10.9.0.5", "state": ["FAILED"]}]
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=json.dumps(rows)))
+    assert netscan.read_neighbours() == {"10.9.0.2": "aa:00:00:00:00:02"}
+
+    async def never(ip, timeout):
+        return False
+    monkeypatch.setattr(netscan, "_ping", never)
+    monkeypatch.setattr(netscan, "_tcp", never)
+    import asyncio
+    found = asyncio.run(netscan.sweep(["10.9.0.2", "10.9.0.3", "10.9.0.4", "10.9.0.5"], settle=0))
+    assert set(found) == {"10.9.0.2"} and found["10.9.0.2"]["via"] == "arp"
 
 
 def test_reservation_rules(client):

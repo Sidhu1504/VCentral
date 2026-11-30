@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     sync_interval_seconds: int = 30
     # Sweep the configured subnets (ping/ARP) to find addresses used by devices that are not VMs. 0 = off.
     ip_scan_interval_minutes: int = 15
+    ip_hold_off_days: int = 0
+    agent_auto_update: bool = True
     metrics_raw_retention_days: int = 7
     metrics_hourly_retention_days: int = 180
     history_retention_days: int = 365

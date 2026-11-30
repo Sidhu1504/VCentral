@@ -277,15 +277,21 @@ A map of every address in your networks and what holds it, so you never hand out
 | Infrastructure | Gateways, DNS servers, ESXi hosts, vCenter: never offered as free |
 | Template | Used by a VM template |
 | Reserved | Set aside by hand (e.g. a DHCP pool or a printer) |
-| Powered-off VM | The last IP of a VM that is off: it takes it back when started |
-| Other device | Something answered the network scan but is not a VM |
+| Powered-off VM | The last IP of a VM that is off: it takes it back when started. Shows how long it has been off |
+| Other device | Something answered the network scan in the last 24 hours but is not a VM |
 | **Free** | Nothing claims it |
+| **Probably free** (dashed outline) | Counted as free, with only old evidence: a device that has not answered for over 24 hours, or a VM powered off for longer than *Settings → Powered-off VMs keep their IP for*. Hover to see which |
 
 - **Networks tab** (admins): add or edit networks: CIDR, name, gateway, DNS, VLAN. Currently 192.168.14.0/24
   (gateway .14.1) and 192.168.15.0/24 (gateway .15.1). A new network or host subnet needs no restart.
 - **Conflicts** are highlighted, for example something answering on a powered-off VM's address.
 - The **network scan** (every 15 minutes by default, can be switched off in Settings) pings the addresses in your
-  networks. Tell your security team, as their tools may notice it.
+  networks and checks which devices the vCentral server can see on the local network right now. Only devices
+  confirmed live count; one that has left stops holding its address after 24 hours. Tell your security team, as their
+  tools may notice the scan.
+- **Powered-off VMs** keep their address as long as they exist by default. If old powered-off VMs block addresses
+  you want to reuse, set *Settings → Powered-off VMs keep their IP for* to 30–180 days. Before reusing such an
+  address, check the VM does not have a static IP configured, or it will clash when started.
 
 ### 4.10 Agents
 
@@ -297,8 +303,13 @@ Every agent, whether it is reporting, which VM it belongs to, and its version.
   - Tokens always expire: choose 1, 7, 30 or 90 days.
   - *Template* tokens last up to a year: install on a VM template once, and every VM deployed from it enrols
     itself.
-- **Update outdated agents** updates every agent that is older than the version vCentral carries. Agents only need
-  updating when the agent itself changes, not every time vCentral is upgraded.
+- **Agents update themselves automatically.** When vCentral carries a newer agent, outdated agents that are online
+  update in batches of 20, every few minutes, with no clicks. Agents that are offline update when they come back.
+  - The *Version* column shows the progress: *updating soon*, *updating*, *will retry* (after a failure, within the
+    hour), or *update by hand* (failed 3 times, too old to update itself, or installed with `--disable-tasks`).
+  - **Update all now** updates every outdated agent immediately.
+  - Switch to manual updates in *Settings → Agent updates*.
+  - Agents only need updating when the agent itself changes, not every time vCentral is upgraded.
 - **Revoke** stops accepting an agent's reports immediately. **Link VM** attaches an agent to its VM by hand.
 
 ### 4.11 Onboarding
@@ -382,6 +393,7 @@ Every download is recorded in the audit log.
 - **Settings:**
   - Agent metrics interval (10 s – 1 min) and inventory interval (15 min – 6 h).
   - vCenter sync interval and the network scan.
+  - How long powered-off VMs keep their IP, and automatic or manual agent updates.
   - Sign-up, and approval rules.
   - Onboarding digest, email and Google Chat tests.
 
@@ -454,6 +466,8 @@ window.
 | A VM is skipped by patching | The preview says why: appliance (monitor-only), policy *Block*, no agent, or agent too old |
 | A CVE panel says details are not available | The vCentral server cannot reach NVD / OSV.dev. Your own findings still show |
 | *Wake up* says a privilege is missing | Give vCentral's vCenter role *Virtual machine → Interaction → Inject USB HID scan codes* |
+| An address you know is free is shown as taken | Hover it on the map: it names what holds it. A powered-off VM: shorten *Settings → Powered-off VMs keep their IP for*. A template or reservation: change it there. An *Other device*: something really answered in the last 24 hours |
+| An agent shows *update by hand* | Hover the tag for the reason. Use **Update** on its row for a one-line command to run on the VM |
 | Right-sizing says "needs 3 days of data" | The VM is new or was off. Wait until vCenter has 3 days of hourly figures |
 
 ---
