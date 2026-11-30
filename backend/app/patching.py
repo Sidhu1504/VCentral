@@ -108,6 +108,43 @@ if [ "$FORCE_APPLIANCE" != "yes" ]; then
     fi
 fi
 
+installed() {{ dpkg-query -W -f '${{Status}}' "$1" 2>/dev/null | grep -q 'ok installed'; }}
+
+# Ubuntu / Debian: a new kernel is a new package (linux-image-6.8.0-147-generic), never an upgrade of the installed
+# one, so "upgradable" packages only bring it in through a meta package (linux-image-generic, linux-image-amd64).
+# Without that meta package (removed, or a minimal image) kernel fixes are never installed: do it here.
+apt_kernel() {{
+    running=$(uname -r)                                              # 6.8.0-134-generic
+    series=${{running%%-*}}                                          # 6.8.0
+    rabi=$(echo "$running" | sed -n 's/^[0-9.]*-\([0-9][0-9]*\)-.*$/\1/p')  # 134
+    flavour=$(echo "$running" | sed -n 's/^[0-9.]*-[0-9][0-9]*-//p')        # generic
+    if [ -z "$rabi" ] || [ -z "$flavour" ]; then log "Kernel: running $running (not a packaged kernel; skipped)"; return 0; fi
+    newest=$(apt-cache pkgnames "linux-image-$series-" 2>/dev/null | grep -E "^linux-image-$series-[0-9]+-$flavour\$" | sort -V | tail -1)
+    nabi=$(echo "$newest" | sed -n "s/^linux-image-$series-\([0-9][0-9]*\)-.*\$/\1/p")
+    if [ -n "$nabi" ] && [ "$nabi" -gt "$rabi" ] && ! installed "$newest"; then
+        if [ "$MODE" = "security" ] && ! apt-cache policy "$newest" 2>/dev/null | grep -q -- '-security'; then
+            log "Kernel: $newest is available but not as a security update; skipped in security mode."
+        elif excluded "$newest" || excluded linux; then
+            log "Skipping (excluded): $newest"
+        else
+            pkgs="$newest"
+            installed "linux-modules-extra-$running" && pkgs="$pkgs linux-modules-extra-$series-$nabi-$flavour"
+            log "Kernel: running $running; installing the newer kernel:$pkgs (no kernel meta package such as linux-image-$flavour is installed to bring it in)"
+            apt-get install -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold $pkgs || rc=1
+        fi
+    fi
+    held=$(apt-mark showhold 2>/dev/null | grep '^linux-' | tr '\n' ' ')
+    [ -n "$held" ] && log "Kernel packages on hold, never updated until released with apt-mark unhold: $held"
+    latest=$(dpkg-query -W -f '${{Package}} ${{Status}}\n' "linux-image-$series-*-$flavour" 2>/dev/null | grep 'ok installed' \
+             | sed -n "s/^linux-image-\([^ ]*\) .*\$/\1/p" | sort -V | tail -1)
+    if [ -n "$latest" ] && [ "$latest" != "$running" ]; then
+        log "Kernel: $latest is installed but $running is still running; a reboot is needed to use it."
+        need_reboot=1
+    else
+        log "Kernel: running $running, the newest installed."
+    fi
+}}
+
 need_reboot=0
 rc=0
 log "Mode: $MODE, reboot: $REBOOT, excluded: ${{EXCLUDE:-none}}"
@@ -139,11 +176,20 @@ if command -v apt-get >/dev/null 2>&1; then
         list="$list $name"
     done
     if [ -z "$list" ]; then
-        log "Nothing to install."
+        log "No package upgrades to install."
     else
         log "Installing:$list"
         apt-get install -y -q --only-upgrade -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold $list || rc=1
     fi
+    kernel=0
+    if [ "$MODE" = "packages" ]; then
+        for p in $PKGS; do
+            case "$p" in linux|linux-signed*|linux-meta*|linux-hwe*|linux-image-*|linux-modules-*) kernel=1 ;; esac
+        done
+    else
+        kernel=1
+    fi
+    [ $kernel -eq 1 ] && apt_kernel
     [ -f /var/run/reboot-required ] && need_reboot=1
 elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
     PM=dnf; command -v dnf >/dev/null 2>&1 || PM=yum

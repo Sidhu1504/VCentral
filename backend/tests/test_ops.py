@@ -178,3 +178,53 @@ def test_remote_targets_ignore_addresses_a_vm_claims(setup):
         vm.ip_addresses = ["10.0.0.5", "127.0.0.1", "10.0.0.1", "192.0.2.9", "169.254.1.1"]
         db.commit()
         assert vm_addresses(db, vm) == ["10.0.0.5"]  # loopback, gateway, link-local and outside networks refused
+
+
+STUBS = {
+    "uname": 'echo 6.8.0-134-generic',
+    "apt-get": 'echo "apt-get $*" >> "$LOGF"',
+    "apt": 'echo Listing...',
+    "apt-mark": 'exit 0',
+    "apt-cache": '''case "$1" in
+ pkgnames) printf 'linux-image-6.8.0-134-generic\\nlinux-image-6.8.0-149-generic\\nlinux-image-6.8.0-151-lowlatency\\n' ;;
+ policy) echo "6.8.0-149.149 500 http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages" ;;
+esac''',
+    "dpkg-query": '''for a in "$@"; do last=$a; done
+inst="linux-image-6.8.0-134-generic linux-modules-extra-6.8.0-134-generic $EXTRA"
+case "$*" in
+ *'${Package}'*) for p in $inst; do case $p in linux-image-*) echo "$p install ok installed";; esac; done ;;
+ *'${Status}'*) case " $inst " in *" $last "*) echo "install ok installed";; esac ;;
+esac''',
+}
+
+
+@pytest.mark.parametrize("mode,packages,extra,expect", [
+    ("security", None, "", "install -y -q -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "
+                           "linux-image-6.8.0-149-generic linux-modules-extra-6.8.0-149-generic"),
+    ("packages", ["linux"], "", "linux-image-6.8.0-149-generic"),  # the Update button on a kernel CVE
+    ("security", None, "linux-image-6.8.0-149-generic", "VCENTRAL_REBOOT_REQUIRED=1"),  # installed, not running yet
+    ("packages", ["openssl"], "", None),  # other packages never pull in a kernel
+])
+def test_apt_patch_installs_new_kernels_without_a_meta_package(tmp_path, mode, packages, extra, expect):
+    """A new Ubuntu/Debian kernel is a new package name, so 'upgradable' never lists it without linux-image-generic."""
+    import subprocess
+
+    from app.patching import scripts
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in STUBS.items():
+        (bin_dir / name).write_text("#!/bin/sh\n" + body + "\n")
+        (bin_dir / name).chmod(0o755)
+    script = scripts(mode, "never", [], packages=packages)[0]
+    script = script.replace("PATH=/usr/local/sbin:", f"PATH={bin_dir}:", 1)
+    log = tmp_path / "log"
+    out = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
+                         env={"LOGF": str(log), "EXTRA": extra, "PATH": "/usr/bin:/bin"})
+    assert out.returncode == 0, out.stdout + out.stderr
+    calls = log.read_text() if log.exists() else ""
+    if expect is None:
+        assert "linux-image" not in calls and "Kernel:" not in out.stdout
+    elif expect.startswith("VCENTRAL"):
+        assert expect in out.stdout and "install" not in calls
+    else:
+        assert expect in calls, out.stdout
