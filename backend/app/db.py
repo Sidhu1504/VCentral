@@ -10,7 +10,12 @@ log = logging.getLogger(__name__)
 
 _settings = get_settings()
 _connect_args = {"check_same_thread": False} if _settings.database_url.startswith("sqlite") else {}
-engine = create_engine(_settings.database_url, pool_pre_ping=True, connect_args=_connect_args)
+# The API serves sync endpoints from a pool of 40 threads (AnyIO's default), each holding one connection while it
+# runs: size the pool to match, so requests never queue for a connection behind each other. PostgreSQL's default
+# max_connections (100) covers the API and the worker. A request that still cannot get one fails after 15 s
+# (sooner than the agents' own request timeout) instead of piling up.
+_pool = {} if _settings.database_url.startswith("sqlite") else {"pool_size": 20, "max_overflow": 20, "pool_timeout": 15}
+engine = create_engine(_settings.database_url, pool_pre_ping=True, connect_args=_connect_args, **_pool)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 
@@ -87,6 +92,7 @@ ADDED_COLUMNS = [
     ("users", "failed_logins", "INTEGER NOT NULL DEFAULT 0"),
     ("users", "locked_until", "TIMESTAMP"),
     ("task_runs", "signed", "JSON"),
+    ("agents", "replaces_on_vm_id", "INTEGER"),
 ]
 
 

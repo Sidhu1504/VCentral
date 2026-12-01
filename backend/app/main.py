@@ -1,5 +1,8 @@
 """vCentral API. Run with:  uvicorn app.main:app"""
 import logging
+import logging.handlers
+import queue
+import time
 import secrets
 import os
 from contextlib import asynccontextmanager
@@ -7,6 +10,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy import func, select
 
 from .api import (activity, agent_api, agents_admin, auth, dashboard, infra_api, vulns_api, ops_api, insights_api, network, onboarding, owners_api, remote_api, reports_api, system,
@@ -14,7 +18,7 @@ from .api import (activity, agent_api, agents_admin, auth, dashboard, infra_api,
 from .config import get_settings
 from .db import SessionLocal, init_db
 from .models import User
-from .security import hash_password, refresh_session
+from .security import client_ip, hash_password, refresh_session
 
 log = logging.getLogger("vcentral")
 settings = get_settings()
@@ -54,7 +58,11 @@ async def lifespan(_: FastAPI):
         raise RuntimeError("VCENTRAL_SECRET_KEY must be set to a random value of at least 32 characters")
     init_db()
     bootstrap_admin()
-    yield
+    start_request_log()
+    try:
+        yield
+    finally:
+        stop_request_log()
 
 
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
@@ -80,8 +88,10 @@ async def csrf_and_headers(request: Request, call_next):
         # which a cross-site HTML form cannot send.
         return JSONResponse({"detail": "Missing X-Requested-With header"}, status_code=403)
     response = await call_next(request)
-    if path.startswith("/api/") and response.status_code < 400:
-        refresh_session(request, response)  # slide the idle timeout
+    if path.startswith("/api/") and response.status_code < 400 and getattr(request.state, "session", None):
+        # Slide the idle timeout. It may query the database: never on the event loop, where a wait for a free
+        # connection would freeze every request (and health checks, and shutdown) at once.
+        await run_in_threadpool(refresh_session, request, response)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     if not path.startswith("/api/"):
         # The UI loads only its own scripts; antd injects style tags, hence 'unsafe-inline' for styles only.
@@ -91,6 +101,61 @@ async def csrf_and_headers(request: Request, call_next):
     if request.url.path.startswith("/api/"):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
+
+
+# -- request log --------------------------------------------------------------------------------------------
+# Replaces uvicorn's access log (one journal line per request, half a million a day with 300 agents). Written by a
+# background thread through a queue, so a slow disk can never hold up the event loop.
+request_log = logging.getLogger("vcentral.requests")
+request_log.propagate = False
+_request_log_listener: logging.handlers.QueueListener | None = None
+
+
+def start_request_log() -> None:
+    global _request_log_listener
+    if not settings.request_log_file or _request_log_listener is not None:
+        return
+    try:
+        Path(settings.request_log_file).parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(settings.request_log_file, encoding="utf-8",
+                                                       maxBytes=settings.request_log_max_mb << 20, backupCount=5)
+    except OSError as exc:
+        log.warning("Request log %s not available: %s", settings.request_log_file, exc)
+        return
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    q: queue.SimpleQueue = queue.SimpleQueue()
+    request_log.addHandler(logging.handlers.QueueHandler(q))
+    request_log.setLevel(logging.INFO)
+    _request_log_listener = logging.handlers.QueueListener(q, handler)
+    _request_log_listener.start()
+
+
+def stop_request_log() -> None:
+    global _request_log_listener
+    if _request_log_listener is not None:
+        _request_log_listener.stop()
+        _request_log_listener = None
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    """time client method path status duration user. No query strings (a remote-console ticket travels in one),
+    no bodies, no headers."""
+    started = time.monotonic()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    finally:
+        took = time.monotonic() - started
+        session = getattr(request.state, "session", None) or {}
+        who = f"user:{session['sub']}" if session.get("sub") else ("agent" if request.url.path.startswith("/api/agent/") else "-")
+        line = f"{client_ip(request)} {request.method} {request.url.path} {status} {took * 1000:.0f}ms {who}"
+        if request_log.handlers:
+            request_log.info(line)
+        if took >= settings.slow_request_seconds:
+            log.warning("Slow request (%.1f s): %s", took, line)
 
 
 for r in (auth.router, dashboard.router, vms.router, network.router, activity.router, users.router,

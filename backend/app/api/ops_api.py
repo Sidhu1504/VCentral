@@ -3,6 +3,7 @@ approval queue for both, and each VM's patch policy."""
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -11,7 +12,7 @@ from .. import signing
 from ..agents import is_online, representative_agents
 from ..audit import audit
 from ..config import get_settings
-from ..db import get_db, iso, utcnow
+from ..db import SessionLocal, get_db, iso, utcnow
 from ..models import VM, SoftwarePackage, Task, TaskRun, User, VulnFinding
 from ..notify import email_configured, send_email
 from ..patching import MODES, REBOOTS, PatchError, clean_excludes, policy_for, scripts as patch_scripts
@@ -255,22 +256,28 @@ def software_list(db: Session = Depends(get_db), _: User = Depends(require_opera
 
 @router.post("/software/upload", status_code=201)
 async def software_upload(request: Request, filename: str = Query(..., max_length=255),
-                          db: Session = Depends(get_db), user: User = Depends(require_admin)):
-    """Raw request body = the file (streamed to disk; up to VCENTRAL_SOFTWARE_MAX_MB)."""
+                          user: User = Depends(require_admin)):
+    """Raw request body = the file (streamed to disk; up to VCENTRAL_SOFTWARE_MAX_MB).
+    No database connection is held while the file streams in (minutes for a large installer), and the database
+    work afterwards runs in a worker thread, never on the event loop."""
     name = clean_filename(filename)
     kind = guess_kind(name)
     try:
         stored_as, size, sha = await store_stream(request.stream(), get_settings().software_max_mb * 1048576)
     except SoftwareError as exc:
         raise HTTPException(413 if "limit" in str(exc) else 400, str(exc))
-    stem = name.rsplit(".", 1)[0]
-    pkg = SoftwarePackage(name=stem[:128], filename=name, stored_as=stored_as, size=size, sha256=sha, kind=kind,
-                          platform=KINDS[kind][0], uploaded_by=user.username, created_at=utcnow())
-    db.add(pkg)
-    db.flush()
-    audit(db, request, user.username, "software_upload", target=name, size=size, sha256=sha)
-    db.commit()
-    return software_out(pkg)
+
+    def save() -> dict:
+        with SessionLocal() as db:
+            stem = name.rsplit(".", 1)[0]
+            pkg = SoftwarePackage(name=stem[:128], filename=name, stored_as=stored_as, size=size, sha256=sha, kind=kind,
+                                  platform=KINDS[kind][0], uploaded_by=user.username, created_at=utcnow())
+            db.add(pkg)
+            db.flush()
+            audit(db, request, user.username, "software_upload", target=name, size=size, sha256=sha)
+            db.commit()
+            return software_out(pkg)
+    return await run_in_threadpool(save)
 
 
 class SoftwareIn(BaseModel):

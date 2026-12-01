@@ -176,22 +176,34 @@ func cmdInstall(args []string) error {
 	}
 	cfg.TasksDisabled = disableTasks
 	cfg.AllowSleep = allowSleep
+	// Order matters. vCentral may already count this as the VM's agent (a reinstall retires the previous one once
+	// this one reports), so the new identity must reach disk even if replacing the program fails. Stop the running
+	// agent first, so it cannot write its own config over ours.
 	stopService()
+	if err := saveConfig(defaultConfigPath(), cfg); err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
 	self, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	dest := installBinPath()
+	keptOld := false
 	if !samePath(self, dest) {
-		if err := copyFile(self, dest); err != nil {
-			return fmt.Errorf("copy binary to %s: %w", dest, err)
+		if err := installBinary(self, dest); err != nil {
+			if _, serr := os.Stat(dest); serr != nil {
+				return fmt.Errorf("copy binary to %s: %w", dest, err) // no agent program at all: cannot continue
+			}
+			// The previous program stays; it runs with the new identity and updates itself from vCentral.
+			fmt.Printf("WARNING: could not replace %s (%v); keeping the installed program with the new enrollment.\n", dest, err)
+			keptOld = true
 		}
-	}
-	if err := saveConfig(defaultConfigPath(), cfg); err != nil {
-		return fmt.Errorf("write config: %w", err)
 	}
 	if err := installService(); err != nil {
 		return fmt.Errorf("install service: %w", err)
+	}
+	if keptOld {
+		fmt.Println("  vCentral updates it to the current version automatically once it reports.")
 	}
 	if template {
 		fmt.Printf("vCentral agent %s installed in template mode.\n  This machine stays idle; every VM deployed from it enrolls itself on first boot.\n"+
@@ -226,7 +238,7 @@ func cmdUpgrade() error {
 	stopService()
 	if !samePath(self, dest) {
 		haveBackup := copyFile(dest, backup) == nil
-		if err := copyFile(self, dest); err != nil {
+		if err := installBinary(self, dest); err != nil {
 			_ = installService() // bring the old version back up
 			return fmt.Errorf("copy binary to %s: %w", dest, err)
 		}
@@ -353,6 +365,26 @@ func samePath(a, b string) bool {
 		return strings.EqualFold(ra, rb)
 	}
 	return ra == rb
+}
+
+// installBinary puts src at dst. If dst cannot be overwritten (Windows: the .exe of a process that is still running,
+// or held open by an antivirus scan), move it aside and write the new one, as the agent's self-update does.
+func installBinary(src, dst string) error {
+	err := copyFile(src, dst)
+	if err == nil {
+		return nil
+	}
+	if _, serr := os.Stat(dst); serr != nil {
+		return err
+	}
+	data, rerr := os.ReadFile(src)
+	if rerr != nil {
+		return err
+	}
+	if ferr := replaceExecutable(dst, data); ferr != nil {
+		return fmt.Errorf("%v; moving the old file aside also failed: %v", err, ferr)
+	}
+	return nil
 }
 
 func copyFile(src, dst string) error {

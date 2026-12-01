@@ -29,7 +29,7 @@ const (
 )
 
 func icacls(args ...string) error {
-	out, err := exec.Command("icacls", args...).CombinedOutput()
+	out, err := exec.Command(systemTool("icacls"), args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("icacls %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}

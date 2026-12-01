@@ -43,6 +43,12 @@ class Settings(BaseSettings):
     metrics_hourly_retention_days: int = 180
     history_retention_days: int = 365
 
+    # One line per API request (time, client, method, path, status, duration, user) in this file, rotated at
+    # request_log_max_mb with 5 old files kept. Empty = off. The native install sets /var/log/vcentral/requests.log.
+    request_log_file: str = ""
+    request_log_max_mb: int = 50
+    slow_request_seconds: float = 5.0  # slower requests are also logged as warnings (journal)
+
     # Self sign-up on the login page. New accounts always get the read-only Viewer role.
     # Admins can change both on the Settings page; these are the starting values.
     signup_enabled: bool = False  # self sign-up is off unless an admin turns it on (Settings page)

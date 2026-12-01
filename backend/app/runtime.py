@@ -28,8 +28,9 @@ CHOICES = {
 }
 
 _lock = threading.Lock()
+_refreshing = threading.Lock()
 _cache: tuple[float, dict] | None = None
-CACHE_SECONDS = 5
+CACHE_SECONDS = 30
 
 
 def defaults() -> dict:
@@ -47,15 +48,32 @@ def _load(db: Session) -> dict:
 
 
 def runtime() -> dict:
+    """Current settings, cached. Called from inside requests that already hold a database connection, so reloading
+    needs a second one: only ONE caller reloads at a time and everyone else keeps using the previous values.
+    (Every request reloading at once used to take the whole connection pool and wait on itself until timeout.)"""
     global _cache
     with _lock:
-        if _cache and time.monotonic() - _cache[0] < CACHE_SECONDS:
-            return dict(_cache[1])
-    with SessionLocal() as db:
-        values = _load(db)
-    with _lock:
-        _cache = (time.monotonic(), values)
-    return dict(values)
+        cached = _cache
+    if cached and time.monotonic() - cached[0] < CACHE_SECONDS:
+        return dict(cached[1])
+    if not _refreshing.acquire(blocking=cached is None):
+        return dict(cached[1])  # another thread is reloading: stale by a few seconds is fine
+    try:
+        with _lock:
+            if _cache and time.monotonic() - _cache[0] < CACHE_SECONDS:
+                return dict(_cache[1])  # reloaded while we waited
+        try:
+            with SessionLocal() as db:
+                values = _load(db)
+        except Exception:
+            if cached:  # database busy or down: keep serving the last known settings
+                return dict(cached[1])
+            raise
+        with _lock:
+            _cache = (time.monotonic(), values)
+        return dict(values)
+    finally:
+        _refreshing.release()
 
 
 def save_runtime(db: Session, changes: dict) -> dict:

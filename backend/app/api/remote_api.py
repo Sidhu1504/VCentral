@@ -1,4 +1,5 @@
 """Remote access: browser SSH/RDP sessions (through guacd) and VMware Remote Console links."""
+import threading
 import ipaddress
 import socket
 import asyncio
@@ -7,6 +8,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+from starlette.concurrency import run_in_threadpool
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -104,13 +106,15 @@ async def start_session(vm_id: int, body: SessionIn, request: Request, user: Use
     s = get_settings()
     if not s.remote_access_enabled:
         raise HTTPException(403, "Remote access is turned off on this server (VCENTRAL_REMOTE_ACCESS_ENABLED)")
-    with SessionLocal() as db:
-        vm = db.get(VM, vm_id)
-        if vm is None:
-            raise HTTPException(404, "VM not found")
-        if body.host not in vm_addresses(db, vm):
-            raise HTTPException(400, "That address does not belong to this VM")
-        vm_name = vm.name
+    def check_vm() -> str:
+        with SessionLocal() as db:
+            vm = db.get(VM, vm_id)
+            if vm is None:
+                raise HTTPException(404, "VM not found")
+            if body.host not in vm_addresses(db, vm):
+                raise HTTPException(400, "That address does not belong to this VM")
+            return vm.name
+    vm_name = await run_in_threadpool(check_vm)  # database work never runs on the event loop
     if not await probe(s.guacd_host, s.guacd_port):
         raise HTTPException(503, "The remote access service (guacd) is not running on the vCentral server. "
                                  "Re-run deploy/native/install.sh, or: sudo systemctl start guacd")
@@ -132,22 +136,28 @@ def _same_origin(ws: WebSocket) -> bool:
     return urlsplit(origin).netloc == ws.headers.get("host")
 
 
-def _audit(ws: WebSocket, username: str, action: str, target: str, success: bool = True, **detail):
+def _audit_sync(ws: WebSocket, username: str, action: str, target: str, success: bool, detail: dict):
     with SessionLocal() as db:
         audit(db, ws, username, action, target, success, **detail)
         db.commit()
 
 
+async def _audit(ws: WebSocket, username: str, action: str, target: str, success: bool = True, **detail):
+    await run_in_threadpool(_audit_sync, ws, username, action, target, success, detail)
+
+
 @router.websocket("/api/remote/tunnel")
 async def tunnel(ws: WebSocket, ticket: str = ""):
     s = get_settings()
-    with SessionLocal() as db:
-        try:
-            user = get_current_user(ws, db)
-        except HTTPException:
-            user = None
-        allowed = user is not None and user.role in ("admin", "operator") and not user.must_change_password
-        user_id = user.id if user else None
+    def who() -> tuple[bool, int | None]:
+        with SessionLocal() as db:
+            try:
+                user = get_current_user(ws, db)
+            except HTTPException:
+                user = None
+            return (user is not None and user.role in ("admin", "operator") and not user.must_change_password,
+                    user.id if user else None)
+    allowed, user_id = await run_in_threadpool(who)
     t = tickets.take(ticket) if ticket else None
     if not allowed or t is None or t.user_id != user_id or not _same_origin(ws):
         await ws.close(code=1008)  # policy violation: not logged in, wrong user, or ticket used/expired
@@ -158,12 +168,12 @@ async def tunnel(ws: WebSocket, ticket: str = ""):
     try:
         reader, writer, conn_id, parser, leftover = await guacd_handshake(s.guacd_host, s.guacd_port, t)
     except GuacError as e:
-        _audit(ws, t.username, "remote.connect", target, False, protocol=t.protocol, login=login, error=str(e))
+        await _audit(ws, t.username, "remote.connect", target, False, protocol=t.protocol, login=login, error=str(e))
         await _fail(ws, str(e), e.status)
         return
     except Exception as e:  # noqa: BLE001
         log.exception("remote session failed to start")
-        _audit(ws, t.username, "remote.connect", target, False, protocol=t.protocol, login=login, error=str(e))
+        await _audit(ws, t.username, "remote.connect", target, False, protocol=t.protocol, login=login, error=str(e))
         await _fail(ws, "Could not start the session", 519)
         return
     t.params.clear()  # drop the password as soon as guacd has it
@@ -171,7 +181,7 @@ async def tunnel(ws: WebSocket, ticket: str = ""):
     sid = conn_id or str(uuid.uuid4())
     live_sessions[sid] = LiveSession(id=sid, username=t.username, vm_id=t.vm_id, vm_name=t.vm_name,
                                      protocol=t.protocol, host=host, login=login)
-    _audit(ws, t.username, "remote.connect", target, protocol=t.protocol, login=login)
+    await _audit(ws, t.username, "remote.connect", target, protocol=t.protocol, login=login)
     started = time.monotonic()
 
     async def guacd_to_browser():
@@ -204,8 +214,12 @@ async def tunnel(ws: WebSocket, ticket: str = ""):
             task.cancel()
         writer.close()
         live_sessions.pop(sid, None)
-        _audit(ws, t.username, "remote.disconnect", target, protocol=t.protocol, login=login,
-               duration_seconds=int(time.monotonic() - started))
+        # Not awaited: this handler may already be cancelled (browser gone), and an await here would drop the
+        # entry. Starting a thread is synchronous; the write itself stays off the event loop.
+        threading.Thread(target=_audit_sync, name="audit-remote-disconnect", daemon=True,
+                         args=(ws, t.username, "remote.disconnect", target, True,
+                               {"protocol": t.protocol, "login": login,
+                                "duration_seconds": int(time.monotonic() - started)})).start()
         await asyncio.gather(*tasks, return_exceptions=True)
         try:
             await ws.close()

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"log"
 	"os"
 	"os/signal"
@@ -62,15 +63,24 @@ func stopService() {
 		return
 	}
 	defer s.Close()
-	if _, err := s.Control(svc.Stop); err != nil {
-		return
-	}
+	// Control fails when the service is already stopping (or starting); keep waiting for it to stop in that case too.
+	_, _ = s.Control(svc.Stop)
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
-		if st, err := s.Query(); err != nil || st.State == svc.Stopped {
+		st, err := s.Query()
+		if err != nil || st.State == svc.Stopped {
 			return
 		}
 		time.Sleep(500 * time.Millisecond)
+	}
+	// Still running after 30 s (busy, or hung): end the process, or its .exe stays locked and cannot be replaced.
+	if st, err := s.Query(); err == nil && st.State != svc.Stopped && st.ProcessId != 0 && st.ProcessId != uint32(os.Getpid()) {
+		log.Printf("service did not stop within 30 seconds; ending process %d", st.ProcessId)
+		if h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, st.ProcessId); err == nil {
+			_ = windows.TerminateProcess(h, 1)
+			_, _ = windows.WaitForSingleObject(h, 10000)
+			_ = windows.CloseHandle(h)
+		}
 	}
 }
 
@@ -111,7 +121,14 @@ func installService() error {
 	_ = s.SetRecoveryActions([]mgr.RecoveryAction{restart, restart, restart}, 86400)
 	// Also restart when the agent stops itself with an error, which is how it finishes a self-update.
 	_ = s.SetRecoveryActionsOnNonCrashFailures(true)
-	return s.Start()
+	err = s.Start()
+	if errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+		// Started again by its recovery action (e.g. after stopService had to end a hung process): restart it so
+		// it runs the binary and config just written.
+		stopService()
+		err = s.Start()
+	}
+	return err
 }
 
 func uninstallService() error {

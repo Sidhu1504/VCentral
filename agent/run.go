@@ -221,7 +221,9 @@ func runLoop(cfgPath string, stop <-chan struct{}) error {
 		if errors.As(err, &ae) {
 			switch ae.Status {
 			case 401:
-				log.Printf("server rejected this agent (%s); it may have been revoked. Retrying in 15 minutes.", ae.Detail)
+				log.Printf("server rejected agent %s (%s): it was revoked or deleted in vCentral, or replaced by a newer "+
+					"install on this VM. To bring this VM back, run the install command for it from vCentral "+
+					"(Onboarding page or the VM's Agent tab) as Administrator/root. Retrying in 15 minutes.", cfg.AgentID, ae.Detail)
 				wait = 15 * time.Minute
 				continue
 			case 409: // server says the machine identity does not match this agent

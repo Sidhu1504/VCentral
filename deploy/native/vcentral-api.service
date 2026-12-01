@@ -11,10 +11,18 @@ Group=vcentral
 WorkingDirectory=/opt/vcentral/backend
 EnvironmentFile=/etc/vcentral/vcentral.env
 Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+# One line per request goes to /var/log/vcentral/requests.log (rotated), not to the journal. A setting of the same
+# name in /etc/vcentral/vcentral.env wins (empty = off).
+Environment=VCENTRAL_REQUEST_LOG_FILE=/var/log/vcentral/requests.log
 # Listens on localhost only; nginx provides HTTPS on 443.
-ExecStart=/opt/vcentral/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+# --no-access-log: uvicorn would write every request to the journal (hundreds of thousands of lines a day).
+# --timeout-graceful-shutdown: on stop/restart, give running requests 15 s, then close (never hang until SIGKILL).
+ExecStart=/opt/vcentral/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-access-log --timeout-graceful-shutdown 15
 Restart=always
 RestartSec=5
+TimeoutStopSec=30
+LogsDirectory=vcentral
+LogsDirectoryMode=0750
 
 # Hardening: the service only needs to read its code and config, and talk to the network.
 NoNewPrivileges=true

@@ -1,4 +1,5 @@
 """Browser SSH/RDP: tickets, the guacd handshake and the relay, against a fake guacd."""
+import time
 import asyncio
 import threading
 
@@ -126,9 +127,16 @@ def test_session(setup):
         with c.websocket_connect(url, subprotocols=["guacamole"]) as ws:
             ws.receive_text()
 
+    # The disconnect entry is written from a worker thread as the session ends (database work stays off the event
+    # loop), so it can land a moment after the socket closed.
+    for _ in range(50):
+        with SessionLocal() as db:
+            actions = [(a.action, a.success) for a in db.query(AuditLog).filter(AuditLog.action.like("remote.%"))]
+        if len(actions) >= 2:
+            break
+        time.sleep(0.05)
+    assert actions == [("remote.connect", True), ("remote.disconnect", True)]
     with SessionLocal() as db:
-        actions = [(a.action, a.success) for a in db.query(AuditLog).filter(AuditLog.action.like("remote.%"))]
-        assert actions == [("remote.connect", True), ("remote.disconnect", True)]
         assert "s3cret" not in str([a.detail for a in db.query(AuditLog)])  # never logged
 
 

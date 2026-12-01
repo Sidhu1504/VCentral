@@ -174,6 +174,9 @@ class Agent(Base):
     status: Mapped[str] = mapped_column(String(16), default="active", index=True)  # active|revoked
     revoked_reason: Mapped[str | None] = mapped_column(String(64))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # Reinstall with a one-time token for this VM: the VM's previous agents are revoked when this one first reports
+    # (not at enrollment, so an install that fails half-way never leaves the VM without a working agent).
+    replaces_on_vm_id: Mapped[int | None] = mapped_column(Integer)
 
     hostname: Mapped[str | None] = mapped_column(String(255), index=True)
     os_family: Mapped[str | None] = mapped_column(String(16))

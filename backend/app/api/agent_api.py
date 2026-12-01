@@ -166,17 +166,21 @@ def enroll(body: EnrollIn, request: Request, db: Session = Depends(get_db)):
     # A reinstall replaces the VM's previous agent only with a one-time token made for that VM, and only when the
     # new agent is on that VM (BIOS UUID / MAC). Reusable tokens (templates) never replace an existing agent:
     # otherwise anyone holding one could take over another VM's agent by claiming its BIOS UUID.
+    # The previous agent is retired only when this one first reports (see report()): if the install fails after
+    # enrolling (program file locked, config not written), the VM keeps its working agent.
+    replacing = False
     if token.vm_id and token.max_uses == 1:
-        found, _ = find_vm(db, agent)
+        found, source = find_vm(db, agent)
         if found is not None and found.id == token.vm_id:
-            for old in db.scalars(select(Agent).where(Agent.vm_id == token.vm_id, Agent.status == "active",
-                                                      Agent.id != agent.id)):
-                old.status, old.revoked_reason, old.revoked_at = "revoked", "replaced by reinstall", now
-                refresh_managed(db, [old.vm_id])
+            replacing = True
+            agent.replaces_on_vm_id = found.id
+            agent.vm_id, agent.link_source = found.id, source  # proven to be this VM: link next to the old agent
+            refresh_managed(db, [found.id])
 
     token.uses += 1
     token.last_used_at = now
-    link_agent(db, agent)
+    if not replacing:
+        link_agent(db, agent)
     enroll_throttle.succeeded("enroll", ip)
     audit(db, request, None, "agent_enroll", target=agent.hostname, token=token.name, agent_id=agent.agent_uuid)
     db.commit()
@@ -238,6 +242,12 @@ def report(body: ReportIn, request: Request, agent: Agent = Depends(current_agen
     m = body.metrics
     if body.ips is not None:  # sent with every report since agent 0.3.0: lets vCentral spot a lost IP quickly
         agent.ips = body.ips
+    if agent.replaces_on_vm_id:
+        # First report of a reinstalled agent: it works, so retire the VM's previous agent(s) now.
+        for old in db.scalars(select(Agent).where(Agent.vm_id == agent.replaces_on_vm_id, Agent.status == "active",
+                                                  Agent.id != agent.id)):
+            old.status, old.revoked_reason, old.revoked_at = "revoked", "replaced by reinstall", now
+        agent.replaces_on_vm_id = None
     agent.last_seen_at, agent.last_ip = now, client_ip(request)
     agent.agent_version = body.agent_version or agent.agent_version
     agent.platform = body.platform or agent.platform

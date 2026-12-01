@@ -1,6 +1,7 @@
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import select
 from fastapi.testclient import TestClient
 
 from app.agents import uuid_variants
@@ -129,8 +130,20 @@ def test_clone_detection_and_reinstall(client):
         db.commit()
     third = enroll(client, "vct_bound").json()
     agents = {a["agent_id"]: a for a in client.get("/api/agents").json()}
+    assert agents[third["agent_id"]]["vm_name"] == "web01"
+    # ... but only once the new agent reports. An install that enrolled and then failed on the VM (program file
+    # locked, config not written) must not cut off the agent that still works there.
+    assert agents[first["agent_id"]]["state"] != "revoked"
+    assert report(client, first["secret"]).status_code == 200
+    assert client.get(f"/api/vms/{vm_id('web01')}").json()["managed"] is True
+
+    assert report(client, third["secret"]).status_code == 200  # the reinstall works: now the old one is retired
+    agents = {a["agent_id"]: a for a in client.get("/api/agents").json()}
     assert agents[first["agent_id"]]["state"] == "revoked" and agents[third["agent_id"]]["vm_name"] == "web01"
     assert report(client, first["secret"]).status_code == 401
+    assert report(client, third["secret"]).status_code == 200
+    with SessionLocal() as db:
+        assert db.scalar(select(Agent).where(Agent.agent_uuid == third["agent_id"])).replaces_on_vm_id is None
 
 
 def test_revoke_link_and_delete(client):

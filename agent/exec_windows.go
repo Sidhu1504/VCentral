@@ -14,13 +14,22 @@ import (
 // verifyPrivateDir before anything is written there.
 func taskDir() string { return filepath.Join(dataDir(), "tasks") }
 
-func powershellPath() string {
+func system32() string {
 	root := os.Getenv("SystemRoot")
 	if root == "" {
 		root = `C:\Windows`
 	}
-	return filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	return filepath.Join(root, "System32")
 }
+
+func powershellPath() string {
+	return filepath.Join(system32(), "WindowsPowerShell", "v1.0", "powershell.exe")
+}
+
+// systemTool is the full path of a Windows tool such as icacls or taskkill. Never look these up in PATH: under
+// VMware Tools guest operations PATH can resolve them through the current directory, which Go refuses to run
+// ("cannot run executable found relative to current directory"), and a planted icacls.exe must never run as SYSTEM.
+func systemTool(name string) string { return filepath.Join(system32(), name+".exe") }
 
 func prepareScript(dir string, id int64, shell, script string) (*exec.Cmd, string, error) {
 	if shell != "powershell" {
@@ -47,7 +56,7 @@ func prepareScript(dir string, id int64, shell, script string) (*exec.Cmd, strin
 
 func killTree(cmd *exec.Cmd) {
 	if cmd.Process != nil {
-		_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
+		_ = exec.Command(systemTool("taskkill"), "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
 	}
 }
 
